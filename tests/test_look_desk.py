@@ -136,6 +136,17 @@ class DeskTests(unittest.TestCase):
         clock.settle()
         self.assertIs(d.cards.body.task, self.hotel)
 
+    def test_hotel_advanced_groups_match_live_card_and_combat_settings(self):
+        from src.look.desk import groups
+
+        grouped = {name: keys for name, _, keys, _ in groups(self.hotel)}
+        self.assertEqual(grouped['选人和选卡'], ['旅馆目标阵容', '选人后自动登记', '旅馆智能选卡',
+                                                '自动刷新三选一', '伤害类型偏向', '优先牌名'])
+        for key in ('大招 Q', '技能 E', '自动放支援技', '支援技顺序'):
+            self.assertIn(key, grouped['战斗'])
+        actual = [key for keys in grouped.values() for key in keys]
+        self.assertCountEqual(actual, self.hotel.advanced_keys)
+
     def test_replacing_a_partial_page_and_rolling_back_cancel_work(self):
         from shiboken6 import isValid
         d = self.desk

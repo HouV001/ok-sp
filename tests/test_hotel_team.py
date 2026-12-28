@@ -604,7 +604,9 @@ class TeamMemoryTests(unittest.TestCase):
         from src.daily_flow.modules import hotel_lead, hotel_shop, hotel_special
         # 借侦探的表核对接线，角色自己的分数另测。
         self.configured(**{'主 C': '阿芙', '旅馆选牌策略': '输出优先'})
-        self.enterContext(patch.dict(hotel_lead.SCORES, alf=hotel_lead.SCORES['detective-muninn']))
+        # 三档与真实标签还会加分；使用显著差异专门验证阿芙评分表接线，而非两种角色最后分相同。
+        sample_scores = dict(hotel_lead.SCORES['detective-muninn'], 藏匿的尖刺=100.)
+        self.enterContext(patch.dict(hotel_lead.SCORES, alf=sample_scores))
         names = ('火彩晶', '寒水方', '火欧珀')
         choice = hotel.hotel_strategy.choose_card_index('催化剂', names, self.task._hotel_team)
         self.assertEqual(choice.matched_name, '寒水方')

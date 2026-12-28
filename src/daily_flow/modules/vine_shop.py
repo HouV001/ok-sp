@@ -8,6 +8,7 @@ from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.modules.vine_prompt import Line, lettering_confirmed
 from src.daily_flow.modules.vine_recog import template_image
 from src.daily_flow.modules.vine_rules import VALUES
+from src.daily_flow.modules import vine_wait
 from src.daily_flow.modules.vine_wait import shop_frames
 # 保留从 vine_shop 导入的商品类型和页面判断。
 from src.daily_flow.modules.vine_shop_goods import (
@@ -256,12 +257,16 @@ class RefreshChanged(RuntimeError):
 
 
 _MISSED = object()  # 只代表刚才这一笔已核实没点上
+# 释放左键后短停，待界面处理完点击再将指针移到货架间空白处。
+LEAVE_BUTTON_DELAY = .05
 
 
-def _leave_button(native, guard):
+def _leave_button(task, native, guard):
     # 两列货架中间是空白。点击已发，移开时被挡或关掉更换也要继续核对这笔交易。
     if hasattr(native, 'center_cursor'):
         try:
+            guard()
+            task.sleep(LEAVE_BUTTON_DELAY)
             guard()
             native.center_cursor(0, guard)
         except (WindowTemporarilyBlocked, RefreshChanged):
@@ -302,10 +307,11 @@ def _refresh(task, native, journal, sample, check, view):
         native.click_client('vine_refresh', view.point, input_guard)
         if not token:
             raise RuntimeError('无法记录更换商品，未提交')
-        moved = _leave_button(native, check_options)
+        clicked = vine_wait.monotonic()
+        moved = _leave_button(task, native, check_options)
         previous = None
         same = moved and view.held is not None and None not in view.names
-        for frame, hit, long_enough in shop_frames(task, sample):
+        for frame, hit, long_enough in shop_frames(task, sample, since=clicked):
             if frame is None or frame.shape[:2] != (1080, 1920) or not _shop(frame, hit, task):
                 previous = None  # 换货时货架会淡出再淡入
                 same = False
@@ -375,7 +381,8 @@ def _buy_one(task, native, lease, journal, read, guard, offer, refusal_baseline,
     try:
         input_guard()
         native.click_client('vine_upgrade', offer.point, input_guard)
-        moved = _leave_button(native, input_guard)
+        clicked = vine_wait.monotonic()
+        moved = _leave_button(task, native, input_guard)
         old = None
         confirmed = None
         settled = False
@@ -384,7 +391,7 @@ def _buy_one(task, native, lease, journal, read, guard, offer, refusal_baseline,
         debit_seen = False
         # 知情者、印章的库存随商品一起读。升级另外核对左栏知情者数量和上限。
         same = moved and (held is not None if offer.category == 'upgrade' else offer.owned is not None)
-        for frame, hit, long_enough in shop_frames(task, sample, interval=.06):
+        for frame, hit, long_enough in shop_frames(task, sample, interval=.06, since=clicked):
             if frame is None:
                 same = settled = rejected_settled = False
                 continue

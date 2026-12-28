@@ -1,0 +1,38 @@
+import { current, follow, leave, pair } from '../pc/link.js';
+import { clockOffset } from '../logic/time.js';
+
+/** status: new (not paired), connecting, online, offline. offset: how far the clock of this device is behind the PC's, in ms. */
+export const state = { status: 'new', snapshot: null, reason: null, offset: 0 };
+
+const painters = [];
+export const onRender = paint => { painters.push(paint); };
+export const render = () => { for (const paint of painters) paint(state); };
+export const now = () => Date.now() + state.offset;
+/** The PC's day, whatever the clock of this device says. */
+export const today = () => (state.snapshot?.time ?? new Date().toISOString()).slice(0, 10);
+
+let stop = () => {};
+export function connect() {
+  stop();
+  if (!current()) { Object.assign(state, { status: 'new', snapshot: null, reason: null }); render(); return; }
+  Object.assign(state, { status: 'connecting', reason: null });
+  render();
+  stop = follow(news => {
+    Object.assign(state, news);
+    if (news.snapshot) state.offset = clockOffset(news.snapshot.time, Date.now());
+    render();
+  });
+}
+
+/** Answers what stood in the way, or null. */
+export async function enter(code) {
+  const reply = await pair(code);
+  if (!reply.ok) return reply.error ?? '电脑没有回答。';
+  connect();
+  return null;
+}
+export async function forget() {
+  stop();
+  await leave();
+  connect();
+}

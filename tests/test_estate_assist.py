@@ -15,7 +15,7 @@ try:
     from src.daily_flow.actions import ActionGateway
     from src.daily_flow.contracts import ModuleResult, ModuleStatus
     from src.daily_flow.failure import note_cause
-    from src.daily_flow.journal import ActionJournal, _ACTION_CHECK
+    from src.daily_flow.journal import ARCHIVE_DIR_NAME, ActionJournal, _ACTION_CHECK
     from src.daily_flow import estate_runner
     from src.daily_flow.modules import estate, estate_assist as assist, estate_assist_ui as ui, gift_ui
     from src.daily_flow.orchestrator import DailyOrchestrator
@@ -859,6 +859,60 @@ class HandoverTests(Fakes):
         report = self.daily(game, after=lambda: setattr(game, 'missing', 30))
         self.assertEqual(game.pages, THERE + HOMEWARD + THERE[1:] + HOMEWARD)
         self.assertEqual((game.missing, report.overall_status), (0, 'completed'))
+
+    def test_autofile_preserves_completed_shared_page_and_fresh_handover_guards(self):
+        self.journal.auto_file = True
+        game = Town('召回', '召回')
+        report = self.daily(game)
+        self.assertEqual(game.pages, THERE + HOMEWARD)
+        self.assertEqual(self.options['estate_assist'], {'start_page': ESTATE})
+        self.assertEqual(report.overall_status, 'completed')
+
+        game = Town('召回', '召回', view='vague')
+        report = self.daily(game)
+        self.assertIn(ModuleStatus.UNCONFIRMED, self.statuses(report))
+        self.assertNotIn('start_page', self.options['estate_assist'])
+
+        game = Town('召回', '召回')
+        report = self.daily(game, after=lambda: setattr(game, 'page', 'world'))
+        self.assertEqual(game.pages, THERE + ['world'] + THERE[1:] + HOMEWARD)
+        self.assertEqual(report.overall_status, 'completed')
+
+        self.play(Game('召回', '协助', start='swallowed'))
+        # 上轮有效旧记录可留档，但它在交接决策时仍是锁，不得跳过独立进页与新证据。
+        original = self.own.path.read_bytes()
+        self.assertTrue(self.own.has_pending())
+        game = Town('召回', '召回')
+        report = self.daily(game)
+        self.assertEqual(game.pages, ['world'] + (THERE[1:] + HOMEWARD)*2)
+        self.assertIs(report.modules[1].status, ModuleStatus.SKIPPED_NO_WORK)
+        self.assertEqual(self.options, {'estate': {}, 'estate_assist': {}})
+        self.assertFalse(self.own.path.exists())
+        folder = self.own.path.parent / ARCHIVE_DIR_NAME
+        result, = folder.glob('*.result.json')
+        archived = json.loads(result.read_text(encoding='utf8'))
+        self.assertEqual(archived['status'], '已归档，结果未核对')
+        self.assertEqual((folder / archived['archived_file']).read_bytes(), original)
+
+    def test_autofile_current_uncertain_income_never_hands_over_or_repeats(self):
+        self.journal.auto_file = True
+        game = Town('召回', '召回')
+        sent = []
+        original = game.press
+
+        def lost(action):
+            sent.append(action)
+            original(action)
+            if action == INCOME:
+                game.view = 'ready'  # 模拟提交未生效或迟到，不能确认冷却。
+        game.press = lost
+        report = self.daily(game)
+        self.assertEqual(sent.count(INCOME), 1)
+        self.assertEqual(game.pages, THERE)
+        self.assertIs(report.modules[0].status, ModuleStatus.UNCERTAIN)
+        self.assertEqual(self.statuses(report)[1:], [ModuleStatus.PENDING]*2)
+        self.assertNotIn('estate_assist', self.options)
+        self.assertTrue(report.pending)
 
     def test_out_of_time_between_the_two_sends_nothing_more(self):
         game = Town('召回', '召回')

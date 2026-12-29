@@ -134,7 +134,9 @@ class TrainingRunTest(unittest.TestCase):
         cases = (({tr.ALLOW: False}, 240, '没有打开「允许消耗精力领奖」'), ({tr.RATE: '未选择'}, 240, '还没选领取倍率'),
                  ({}, None, '没读到当前精力'), ({}, 59, '当前精力 59，不够这一场的 60'))
         for config, energy, reason in cases:
-            for start, action in ((self.first, '未进入'), (tr.Scene('difficulty', (210, 388), 240, 4), '未切换难度')):
+            for start, action in ((self.first, '未进入'), (tr.Scene('difficulty', (210, 388), 240, 4), '未切换难度'),
+                                  (tr.Scene('prep'), '未切换历练分类'), (tr.Scene('scroll'), '未翻动列表'),
+                                  (tr.Scene('list'), '未从历练列表出发')):
                 with self.subTest(reason=reason, action=action):
                     self.moves.clear()
                     self.task.config = {tr.ALLOW: True, tr.RATE: tr.DOUBLE, **config}

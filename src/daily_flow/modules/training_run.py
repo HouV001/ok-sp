@@ -730,7 +730,7 @@ def _confirm_reward(journal, receipt, plan, label, *, check_budget, submit, wait
 
 
 def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, receipt=None,
-            direct_only=False, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
+            direct_only=False, prepare=None, turn_probe=None, measure_turn=None, expected_energy=None, from_restart=False,
             retry_next=False, reserve=0, on_entry=None, remaining_authorization=None, auto_rate=False, single_only=False,
             charge_limit=None, reentered=False):
     if target not in TARGETS:
@@ -1544,44 +1544,67 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return skip('连续挑战未回到本副本入口，不重新传送或接管战斗')
     if view.page in ('prep', 'scroll', 'list'):
         check_shared(view.energy)
-    if view.page == 'prep':
-        if below_reserve(baseline):
-            return skip(reserve_reason(baseline, '未切换历练分类'), LimitReached)
-        if reason := unpaid(baseline, '未切换历练分类'):
-            return skip(reason)
-        send(view, True)
-        view = wait({'list','scroll'})
-        if view.energy is None or (view.energy < baseline if all_energy else not regenerated(baseline, view.energy)):
-            return skip('切换历练分类时精力读数变化，未前往')
-        baseline = view.energy
-    if view.page == 'scroll':
-        if below_reserve(baseline):
-            return skip(reserve_reason(baseline, '未翻动列表'), LimitReached)
-        if reason := unpaid(baseline, '未翻动列表'):
-            return skip(reason)
-        send(view, True)
-        view = wait({'list'}, 4, reason='下翻一次后未确认副本按钮')
-        if view.energy is None or (view.energy < baseline if all_energy else not regenerated(baseline, view.energy)):
-            return skip('翻页时精力读数变化，未前往')
-        baseline = view.energy
-    if view.page == 'list':
-        if below_reserve(baseline):
-            return skip(reserve_reason(baseline, '未从历练列表出发'), LimitReached)
-        if reason := unpaid(baseline, '未从历练列表出发'):
-            return skip(reason)
-        send(view, True)
-        picked[0] = True  # 已核对本项副本卡片并点击；此后到确认快速移动前的不可直达提示属于本项
-        if direct_only:
-            view = wait({'travel'}, reason='未确认所选历练支持直接快速移动，未执行跑图或追踪')
-        else:
-            view = wait({'travel','open_prompt','difficulty','enter'})
-        picked[0] = False
+
+    def travel_to_target(*, returning=False):
+        """进场和战后共用同一副本的分类、翻页、卡片和快速移动。落地后由调用处决定下一步。"""
+        nonlocal view, baseline
+        # 回传沿用同一场的入场基线，路线上的每一页都用刚刚核实的读数。
+        route_energy = view.energy if returning else baseline
+        if returning:
+            check_shared(route_energy)
+
+        def blocked(action):
+            if reason := unpaid(route_energy, action):
+                return skip(reason)
+            if below_reserve(route_energy):
+                return skip(reserve_reason(route_energy, action), LimitReached)
+
+        def reread():
+            nonlocal route_energy, baseline
+            now = view.energy
+            if now is None or (now < route_energy if all_energy else not regenerated(route_energy, now)):
+                return False
+            if returning and not all_energy and not regenerated(baseline, now):
+                return False  # 固定倍率也不能借连续多次自然恢复放宽原场基线。
+            route_energy = now
+            if not returning:
+                baseline = now
+            return True
+
+        if view.page == 'prep':
+            if reason := blocked('未切换历练分类'):
+                return reason
+            send(view, True)
+            view = wait({'list','scroll'})
+            if not reread():
+                return skip('切换历练分类时精力读数变化，未前往')
+        if view.page == 'scroll':
+            if reason := blocked('未翻动列表'):
+                return reason
+            send(view, True)
+            view = wait({'list'}, 4, reason='下翻一次后未确认副本按钮')
+            if not reread():
+                return skip('翻页时精力读数变化，未前往')
+        if view.page == 'list':
+            if reason := blocked('未从历练列表出发'):
+                return reason
+            send(view, True)
+            picked[0] = not returning  # 战后无法直达也不能当成未入场的副本跳过
+            if direct_only or returning:
+                view = wait({'travel'}, reason='未确认所选历练支持直接快速移动，未执行跑图或追踪')
+            else:
+                view = wait({'travel','open_prompt','difficulty','enter'})
+            picked[0] = False
+        if view.page == 'travel':
+            if not can_pay():
+                return '未授权精力，未确认快速移动'
+            send(view, True)
+
+    if reason := travel_to_target():
+        return reason
     travelled = view.page == 'travel'
     if travelled:
-        if not can_pay():
-            return '未授权精力，未确认快速移动'
-        send(view, True)
-        # 仅在已复核目标并实际点击直达后，允许行装副本凭落地 HUD 朝门前进。
+        # travel_to_target 已核实并发送本次直达；仅进场时采用行装落地引导。
         landing = training_targets.category(target) == '行装整顿'
         task.info_set('历练导航', f'等待传送，查找「{target}」入口')
         view = wait({'gate_walk','open_prompt','difficulty','enter','battle'}, 32,
@@ -1648,6 +1671,24 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     reward_routes = {'reward_walk','reward_adjacent','reward_prompt',*TURNS}
     view = wait(reward_routes | search_pages, 14,
                 reason='未确认战后大世界或奖励指引，未转动或领奖')
+    # 有领取提示就直接领。只对已核对过目标的场次回传一次，不再走入场流程。
+    known_target = start_page in ('prep', 'scroll', 'list', 'travel') or expected_energy is not None
+    # 腐化实验可能需要再下翻才能找回卡片，离开前无法确认列表位置；保留现场，按原路线找奖。
+    if (prepare and known_target and target != '腐化实验'
+            and (view.page in search_pages or view.reward_marker or view.reward_edge)):
+        check_budget()
+        journal.assert_clear()
+        task.info_set('历练导航', f'战后返回「{target}」领取奖励')
+        native.send_reward_esc(check_budget)
+        reward = False
+        prepare(task, native, lease, journal, sample, check_budget, after_combat=True)
+        view = wait({'prep', 'scroll', 'list'})
+        if view.energy is None or (not all_energy and not regenerated(baseline, view.energy)):
+            raise RuntimeError('战后回传时精力与入场基线不符，未继续')
+        if reason := travel_to_target(returning=True):
+            return reason
+        reward = True
+        view = wait(reward_routes | search_pages, 32, reason='回传后未确认奖励画面，未进入新挑战')
     if view.page in search_pages:
         # 已确认战斗结束且回到可安全原地转动的画面。先向一个方向扫描，
         # 每次重新看画面；方向只在稳定找到奖励提示后才交给接近流程。
@@ -2111,6 +2152,7 @@ def run_rounds(policy, task, native, lease, journal, sample, guard, *,
             remaining = limits[index] if auto_rate else (policy.budget or 0) - spent
             try:
                 message = execute(task, native, lease, journal, sample, guard, target=target, receipt=current,
+                                  prepare=prepare,
                                   direct_only=direct_only, auto_rate=flexible, single_only=single_only,
                                   charge_limit=this_limit, expected_energy=expected, turn_probe=turn_probe,
                                   from_restart=from_restart, measure_turn=measure_turn, reentered=reentered,

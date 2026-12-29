@@ -1,8 +1,7 @@
 import sys
-import time
 import unittest
 from itertools import chain, repeat
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -110,7 +109,7 @@ class TitleHarness:
         driver.size = size
         driver.hwnd_window.visible_monitors = [driver]
         # 游戏进程已启动多少秒，随模拟时钟增长
-        type(driver.identity).started = property(lambda _: time.time() - age - self.now())
+        driver.identity.started = -age
         self.task.executor._last_frame_time = 0
         self.task.next_frame.side_effect = self.capture
         self.task.sleep.side_effect = lambda s: self.events.append(("sleep", s))
@@ -217,7 +216,7 @@ class TitleHarness:
         INTERRUPTIONS.clear()
         with (
             patch.dict(sys.modules, {"src.estate_live": live}),
-            patch.object(launcher.time, "monotonic", side_effect=self.now),
+            patch.object(launcher, "time", SimpleNamespace(monotonic=self.now, time=self.now)),
             patch(
                 "src.title_readonly.title_entry_snapshot", side_effect=self.title
             ) as title,
@@ -584,6 +583,16 @@ class GlobalLauncherTests(unittest.TestCase):
         self.assertEqual(len(harness.clicks), 1)
         self.assertGreaterEqual(harness.clicks[0], 6)
         self.assertEqual(harness.driver.click_client.call_args.args[1], (960, 762))
+        self.assertEqual(harness.pages[-2:], ["reward_home", "reward_home"])
+
+    def test_global_existing_window_rechecks_after_first_frame_missed_title(self):
+        harness = TitleHarness(already_running=True, age=180)
+        harness.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        title = ("other", self.title + [self.box("CLICK TO START", 744, 742, 432, 40)])
+        with patch("src.title_readonly.title_screen", side_effect=chain([("other", ())], repeat(title))):
+            self.assertIsNone(harness.run())
+        self.assertEqual(len(harness.clicks), 1)
+        self.assertGreaterEqual(harness.clicks[0], 3.5)
         self.assertEqual(harness.pages[-2:], ["reward_home", "reward_home"])
 
     def test_global_title_without_prompt_requires_one_server_and_no_dialog(self):

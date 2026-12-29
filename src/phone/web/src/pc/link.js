@@ -8,8 +8,6 @@ const read = name => { try { return JSON.parse(localStorage.getItem(name)); } ca
 const write = (name, value) => { try { value === null ? localStorage.removeItem(name) : localStorage.setItem(name, JSON.stringify(value)); } catch { /* It lasts until the page is closed. */ } };
 export const current = () => read(KEPT) ?? paired;
 const keep = value => { paired = value; write(KEPT, value); };
-/** Forgets the pairing with this key. One that another tab has made meanwhile stays. Answers whether there is none left. */
-const drop = key => { if (current()?.key === key) keep(null); return !current(); };
 
 /** What the PC lists this browser as. */
 function browserName(agent = navigator.userAgent) {
@@ -42,31 +40,37 @@ export async function pair(code) {
   if (reply.ok) keep({ key: reply.key, name: reply.name });
   return reply;
 }
-/** The key is kept until the PC has let go of it. Otherwise it would go on listing this browser. */
+/** The key is kept until the PC has let go of it. Otherwise it would go on listing this browser. A pairing that another tab has made meanwhile stays. */
 export async function leave() {
   const key = current()?.key, reply = await call('POST', '/v1/leave', {}, LOOK_MS);
-  if (reply.ok || reply.forgotten) drop(key);
+  if ((reply.ok || reply.forgotten) && current()?.key === key) keep(null);
   return reply;
 }
-export const picture = () => call('GET', '/v1/picture', null, LOOK_MS);
+/** null: this browser has been paired again since, so the picture is not for the pairing it has now. */
+export async function picture() {
+  const key = current()?.key, reply = await call('GET', '/v1/picture', null, LOOK_MS);
+  return current()?.key === key ? reply : null;
+}
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Asks for the next state again and again. The PC answers when something changes, or after 25 seconds. Answers how to stop it. */
-export function follow(tell) {
+/** Asks for the next state again and again. The PC answers when something changes, or after 25 seconds. Answers how to stop it.
+ *  It is about one pairing. When another tab has paired this browser again, nothing more is told, and again() starts over. */
+export function follow(tell, again) {
+  const key = current()?.key;
   let mine = true, after = '', misses = 0;
   void (async () => {
     while (mine) {
-      const key = current()?.key, reply = await call('GET', `/v1/state?after=${encodeURIComponent(after)}`, null, NEWS_MS);
+      const reply = await call('GET', `/v1/state?after=${encodeURIComponent(after)}`, null, NEWS_MS);
       if (!mine) return;
+      if (current()?.key !== key) { again(); return; }
       if (reply.ok) {
         misses = 0;
         after = reply.rev;
         tell({ status: 'online', ...(reply.snapshot && { snapshot: reply.snapshot }), reason: null });
         continue;
       }
-      if (reply.forgotten && drop(key)) { tell({ status: 'new', snapshot: null, reason: reply.error }); return; }
-      if (reply.forgotten) { after = ''; continue; } // Another tab has paired again.
+      if (reply.forgotten) { keep(null); tell({ status: 'new', snapshot: null, reason: reply.error }); return; }
       after = '';
       // One miss is normal when a phone changes from Wi-Fi to mobile data.
       const first = ++misses === 1;

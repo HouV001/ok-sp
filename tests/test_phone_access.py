@@ -1,13 +1,17 @@
 """手机远程谁能进来、能看到什么：配对码、密钥、地址、来源。只在本机开一个临时端口，不碰游戏。"""
 import importlib.util
 import json
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
 from http.client import HTTPConnection
+from pathlib import Path
 from types import SimpleNamespace as NS
 
-from src.phone import addresses
+from src.phone import addresses, files
 from src.phone.pairing import CODE_LIFETIME, DEVICES, MAX_ATTEMPTS, Pairing
 
 
@@ -75,9 +79,9 @@ class Backend:
 
     def picture(self):
         self.pictures += 1
+        self.meanwhile()
         if self.refuses:
             raise ValueError(self.refuses)
-        self.meanwhile()
         return {'at': 'x', 'image': 'data:image/jpeg;base64,'}
 
     def meanwhile(self):
@@ -145,11 +149,14 @@ class ServerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 2)
 
     def test_a_device_removed_while_its_picture_is_taken_gets_none(self):
-        key = self.paired()
-        self.backend.meanwhile = lambda: self.pairing.remove(self.pairing.find(key)['id'])
-        status, body, _ = self.ask('GET', '/v1/picture', key=key)
-        self.assertEqual((status, self.backend.pictures), (401, 1))
-        self.assertNotIn('image', json.loads(body))
+        for self.backend.refuses in ('', '这一帧没能遮住 UID'):  # 没取成的原因也不告诉它
+            key, before = self.paired(), self.backend.pictures
+            self.backend.meanwhile = lambda: self.pairing.remove(self.pairing.find(key)['id'])
+            status, body, _ = self.ask('GET', '/v1/picture', key=key)
+            self.assertEqual((status, self.backend.pictures - before), (401, 1))
+            self.assertTrue(json.loads(body)['forgotten'])
+            self.assertNotIn('image', json.loads(body))
+            self.assertNotIn(self.backend.refuses or 'image', body.decode())
 
     def test_there_is_nothing_to_operate_the_pc_with(self):
         key = self.paired()
@@ -193,3 +200,15 @@ class ServerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+@unittest.skipUnless(shutil.which('node'), '需要 Node.js')
+class PageTests(unittest.TestCase):
+    def test_late_answers_of_an_old_pairing_count_for_nothing(self):
+        """不开浏览器，用 Node 跑网页自己的脚本，由 phone_web.mjs 决定每个请求什么时候回答。"""
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copytree(files.FOLDER / 'src', Path(folder, 'src'))
+            Path(folder, 'package.json').write_text('{"type": "module"}', encoding='utf-8')
+            run = subprocess.run([shutil.which('node'), str(Path(__file__).with_name('phone_web.mjs')), folder],
+                                 capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('pass 5', run.stdout)

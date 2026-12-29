@@ -135,10 +135,10 @@ class PhoneServer:
             return 200, {**reply, 'snapshot': {'time': moment, **snapshot}} if snapshot is not None else reply
         if route == ('GET', '/v1/picture'):
             try:
-                shot = await asyncio.to_thread(self.backend.picture)
+                reply = {'ok': True, **await asyncio.to_thread(self.backend.picture)}
             except ValueError as error:  # 游戏没开、UID 没遮住：说明原因，不发画面
-                return 200, {'ok': False, 'error': str(error)}
-            return (200, {'ok': True, **shot}) if self._device(request) is not None else FORGOTTEN  # 取画面的时候被移除了，不发
+                reply = {'ok': False, 'error': str(error)}
+            return (200, reply) if self._device(request) is not None else FORGOTTEN  # 取画面的时候被移除了，什么也不发
         if route == ('POST', '/v1/leave'):
             self.pairing.remove(device['id'])
             return 200, {'ok': True}

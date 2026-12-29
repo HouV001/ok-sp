@@ -11,17 +11,19 @@ export const now = () => Date.now() + state.offset;
 /** The PC's day, whatever the clock of this device says. */
 export const today = () => (state.snapshot?.time ?? new Date().toISOString()).slice(0, 10);
 
-let stop = () => {};
+let stop = () => {}, shown; // shown: the key of the pairing that the snapshot came with.
 export function connect() {
   stop();
-  if (!current()) { Object.assign(state, { status: 'new', snapshot: null, reason: null }); render(); return; }
+  const key = current()?.key;
+  if (key !== shown) { shown = key; state.snapshot = null; } // What another pairing showed does not stay.
+  if (!key) { Object.assign(state, { status: 'new', snapshot: null, reason: null }); render(); return; }
   Object.assign(state, { status: 'connecting', reason: null });
   render();
   stop = follow(news => {
     Object.assign(state, news);
     if (news.snapshot) state.offset = clockOffset(news.snapshot.time, Date.now());
     render();
-  });
+  }, connect);
 }
 
 /** Answers what stood in the way, or null. */

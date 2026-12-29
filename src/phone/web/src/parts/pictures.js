@@ -13,7 +13,7 @@ let looking = false, asked = false, turn = 0; // turn: goes on when what was ask
 const wanted = () => state.status === 'online' && !document.hidden && state.snapshot?.game === 'open' && isRunning(state.snapshot);
 async function take() {
   const mine = turn, reply = await picture();
-  if (mine !== turn) return;
+  if (mine !== turn || !reply) return;
   if (reply.ok && isPicture(reply.image)) Object.assign(latest, { src: reply.image, at: reply.at, error: null });
   else latest.error = reply.error ?? '画面没能取到。';
 }
@@ -32,8 +32,8 @@ async function look() {
 }
 async function once() { asked = true; render(); await take(); asked = false; render(); }
 
-onRender(({ status, snapshot }) => {
-  if (status === 'new' || snapshot && snapshot.game !== 'open') { turn++; Object.assign(latest, { src: null, at: null, error: null }); }
+onRender(({ snapshot }) => {
+  if (snapshot?.game !== 'open') { turn++; Object.assign(latest, { src: null, at: null, error: null }); }
   if (wanted()) void look();
 });
 

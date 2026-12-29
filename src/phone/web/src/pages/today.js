@@ -33,5 +33,5 @@ export function today(snapshot) {
       (run || snapshot.launching) && queue.length ? note(`后面还有：${queue.map(shortName).join('、')}`) : null),
     h('div', { class: 'col' },
       run ? [steps(run.steps), info(run), said(run)] : view.mode === 'idle' && snapshot.last ? steps(snapshot.last.steps) : null,
-      h('section', { class: 'end', key: 'end' }, note('现在只能看。开始、停止和改设置，请在电脑上做。'), problem ? note(`没有取消配对，连上以后可以再试。${problem}`, 'bad') : null, big(leaving ? '正在取消…' : '取消配对', leave, { kind: 'plain', disabled: leaving }))));
+      h('section', { class: 'end', key: 'end' }, note('现在只能看。开始、停止和改设置，请在电脑上做。'), problem ? note(`电脑还没有确认取消，连上以后可以再试。${problem}`, 'bad') : null, big(leaving ? '正在取消…' : '取消配对', leave, { kind: 'plain', disabled: leaving }))));
 }

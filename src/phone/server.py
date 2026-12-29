@@ -33,6 +33,15 @@ class TooLarge(Exception):
     pass
 
 
+def problem(address, port):
+    """现在能不能在这个地址上监听：能就是 None，不能就是原因。"""
+    try:
+        socket.create_server((address, port)).close()
+    except OSError as error:
+        return error
+    return None
+
+
 class PhoneServer:
     """backend 提供 feed（状态）、picture()（画面）和 name。places 是 addresses.find 的结果。"""
 

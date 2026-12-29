@@ -6,6 +6,13 @@ export const clockOffset = (pcTime, receivedAt) => Date.parse(pcTime) - received
 export const clockTime = iso => iso.slice(11, 19);
 export const dayAndTime = (iso, today) => iso.slice(0, 10) === today ? `今天 ${iso.slice(11, 16)}` : `${Number(iso.slice(5, 7))}月${Number(iso.slice(8, 10))}日 ${iso.slice(11, 16)}`;
 
+/** When a picture was taken. During a pause the last one stays for long, so with now its age is said too. */
+export function takenAt(iso, now = 0) {
+  if (!iso) return '不知道是什么时候的画面';
+  const age = Math.floor((now - Date.parse(iso)) / 1000);
+  return age >= 10 ? `${clockTime(iso)} · ${lasting(age)}前` : clockTime(iso);
+}
+
 /** 2:05 or 1:02:05, counting up. */
 export function elapsed(startedAt, now) {
   const s = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000)), h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;

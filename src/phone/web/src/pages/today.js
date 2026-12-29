@@ -23,10 +23,10 @@ export function today(snapshot) {
     h('div', { class: 'col' },
       h('section', { class: `hero ${view.mode}`, key: 'hero' }, h('h1', {}, view.title), view.text ? h('p', {}, view.text) : null),
       pc.locked && view.mode === 'idle' ? note('电脑锁屏或者断开了远程桌面。', 'warm') : null,
-      !run && snapshot.last ? last(snapshot.last) : null,
+      view.mode === 'idle' && snapshot.last ? last(snapshot.last) : null,
       drawPicture(snapshot),
-      run && queue.length ? note(`后面还有：${queue.map(shortName).join('、')}`) : null),
+      (run || snapshot.launching) && queue.length ? note(`后面还有：${queue.map(shortName).join('、')}`) : null),
     h('div', { class: 'col' },
-      run ? [steps(run.steps), info(run), said(run)] : snapshot.last ? steps(snapshot.last.steps) : null,
+      run ? [steps(run.steps), info(run), said(run)] : view.mode === 'idle' && snapshot.last ? steps(snapshot.last.steps) : null,
       h('section', { class: 'end', key: 'end' }, note('现在只能看。开始、停止和改设置，请在电脑上做。'), big('取消配对', leave, { kind: 'plain' }))));
 }

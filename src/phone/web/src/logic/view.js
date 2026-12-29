@@ -4,7 +4,7 @@ import { elapsed, lasting } from './time.js';
 /** ok-sp puts notes in brackets behind some names. */
 export const shortName = name => name.split('（')[0].trim();
 export const isPicture = text => typeof text === 'string' && text.startsWith('data:image/jpeg;base64,');
-export const isRunning = snapshot => !!snapshot && (!!snapshot.run || snapshot.queue.length > 0);
+export const isRunning = snapshot => !!snapshot && (!!snapshot.run || snapshot.launching || snapshot.queue.length > 0);
 /** What people really type: full-width digits, a space in the middle. */
 export const cleanCode = typed => typed.normalize('NFKC').replace(/\D/g, '');
 
@@ -15,7 +15,7 @@ export const stepRows = steps => steps.map(one => {
 });
 
 /** The top of the page. mode: need, live, paused, starting, idle. */
-export function topView({ run, queue, game, needs, launch }, now) {
+export function topView({ run, queue, game, needs, launching, launch }, now) {
   if (needs) return { mode: 'need', title: needs.title, text: needs.text };
   if (run) {
     const time = elapsed(run.startedAt, now), rows = stepRows(run.steps), at = rows.findIndex(one => one.state === 'now');
@@ -23,7 +23,7 @@ export function topView({ run, queue, game, needs, launch }, now) {
     if (at >= 0) return { mode: 'live', title: rows[at].name, text: `第 ${at + 1} 项，共 ${rows.length} 项 · ${time}` };
     return { mode: 'live', title: `正在运行${shortName(run.name)}`, text: [time, run.lines.at(-1)?.text].filter(Boolean).join(' · ') };
   }
-  if (game === 'opening') return { mode: 'starting', title: '正在打开白银之城', text: launch ?? '第一次打开可能要一两分钟。' };
+  if (launching) return { mode: 'starting', title: game === 'open' ? '正在进入游戏' : '正在打开白银之城', text: launch ?? '第一次打开可能要一两分钟。' };
   if (queue.length) return { mode: 'starting', title: `${shortName(queue[0])}在排队`, text: '' };
   return { mode: 'idle', title: '没有任务在运行', text: game === 'open' ? '游戏开着。' : '游戏没有打开。' };
 }

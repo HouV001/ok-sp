@@ -19,7 +19,6 @@ def build_page():
     from PySide6.QtGui import QDesktopServices
     from ok.ui.qt.kit import Button, Label, SettingGroup, SettingRow, Switch
     from ok.ui.qt.widget.Tab import Tab
-    from src.phone import addresses
 
     service = _service
 
@@ -64,7 +63,7 @@ def build_page():
                 return
             if not service.pairing.current_code():  # 多半是第一次打开，顺手把配对码亮出来
                 service.pairing.new_code()
-            QDesktopServices.openUrl(QUrl(next(url for kind, url in service.server.urls if kind == addresses.LOCAL)))
+            QDesktopServices.openUrl(QUrl(service.server.urls[0][1]))  # 这台电脑自己的地址排在最前面
             self.refresh()
 
         def refresh(self):

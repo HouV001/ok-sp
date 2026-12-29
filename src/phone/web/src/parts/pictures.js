@@ -1,8 +1,8 @@
 // The game's picture: asked for again and again during a run, and once when somebody asks. It is only looked at, never tapped into the game.
 import { h } from '../core/dom.js';
-import { onRender, render, state } from '../core/store.js';
-import { clockTime } from '../logic/time.js';
-import { isPicture } from '../logic/view.js';
+import { now, onRender, render, state } from '../core/store.js';
+import { takenAt } from '../logic/time.js';
+import { isPicture, isRunning } from '../logic/view.js';
 import { picture } from '../pc/link.js';
 import { big, note } from './ui.js';
 
@@ -10,7 +10,7 @@ const PACE = 3000;
 const latest = { src: null, at: null, error: null }; // The last picture, and why there is no newer one.
 let looking = false, asked = false;
 
-const wanted = () => state.status === 'online' && !document.hidden && state.snapshot?.game === 'open' && !!state.snapshot.run;
+const wanted = () => state.status === 'online' && !document.hidden && state.snapshot?.game === 'open' && isRunning(state.snapshot);
 async function take() {
   const reply = await picture();
   if (reply.ok && isPicture(reply.image)) Object.assign(latest, { src: reply.image, at: reply.at, error: null });
@@ -36,8 +36,8 @@ onRender(({ status, snapshot }) => {
   if (wanted()) void look();
 });
 
-export function drawPicture({ run, game }) {
-  if (game !== 'open') return null;
-  const frame = run || latest.src ? h('div', { class: 'picture' }, latest.src ? h('img', { src: latest.src, alt: '游戏画面' }) : h('span', { class: 'wait' }, latest.error ?? '正在取画面…'), latest.at ? h('time', {}, clockTime(latest.at)) : null) : null;
-  return h('section', { key: 'picture' }, frame, latest.error && (latest.src || !run) ? note(latest.error, 'bad') : null, run ? null : big(latest.src ? '再取一张' : '看画面', () => void once(), { kind: 'soft', disabled: asked }));
+export function drawPicture(snapshot) {
+  if (snapshot.game !== 'open') return null;
+  const live = isRunning(snapshot), frame = live || latest.src ? h('div', { class: 'picture' }, latest.src ? h('img', { src: latest.src, alt: '游戏画面' }) : h('span', { class: 'wait' }, latest.error ?? '正在取画面…'), latest.src ? h('time', {}, takenAt(latest.at, live ? now() : 0)) : null) : null;
+  return h('section', { key: 'picture' }, frame, latest.error && (latest.src || !live) ? note(latest.error, 'bad') : null, live ? null : big(latest.src ? '再取一张' : '看画面', () => void once(), { kind: 'soft', disabled: asked }));
 }

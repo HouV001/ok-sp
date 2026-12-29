@@ -4,6 +4,7 @@ import secrets
 import threading
 import time
 
+from src.phone.runs import LAUNCHER
 from src.phone.server import text_of
 
 DAILY = 'DailyUnifiedTask'
@@ -37,26 +38,26 @@ def _steps(task):
             for key, (state, text, seconds) in daily_order.progress(task).items()]
 
 
-def _game(launching):
+def game_open():
     from ok import og
     method = og.device_manager.capture_method
     try:
-        here = method is not None and bool(method.connected())
+        return method is not None and bool(method.connected())
     except Exception:  # 窗口正在关闭
-        here = False
-    return 'open' if here else 'opening' if launching else 'closed'
+        return False
 
 
 def build(service):
     from ok import og
     executor, controller = og.executor, og.app.start_controller
-    run, last = service.runs.running(), service.runs.last()
-    waiting = [task for task in list(executor.onetime_tasks) if task is not run and (task.enabled or controller.is_task_pending(task))]
+    run, last, launching = service.runs.running(), service.runs.last(), service.runs.launching()
+    waiting = [task for task in list(executor.onetime_tasks) if task is not run and type(task).__name__ != LAUNCHER
+               and (task.enabled or controller.is_task_pending(task))]
     order = list(executor.onetime_task_queue)
     waiting.sort(key=lambda task: order.index(task) if task in order else -1)
     return {
         'pc': {'name': service.name, 'version': str(og.config.get('version')), 'locked': service.locked},
-        'game': _game(service.launching), 'launch': service.launch if service.launching else None,
+        'game': 'open' if game_open() else 'closed', 'launching': launching, 'launch': service.launch if launching else None,
         'run': None if run is None else {
             'name': str(run.name), 'paused': bool(run.paused or executor.paused), 'startedAt': text_of(run.start_time),
             'info': _info(run), 'lines': _lines(), 'steps': _steps(run)},

@@ -1,13 +1,16 @@
 """手机远程显示什么：任务怎么停下的、现在是不是在等人、画面有没有遮住 UID、网页文件齐不齐。全用替身。"""
 import importlib.util
 import re
+import socket
 import threading
 import time
 import unittest
+from http.client import HTTPConnection
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from src.phone.runs import NOT_IN, Runs, ending
+from src.phone.server import text_of
 from src.phone.state import StateFeed
 
 HAS_OK = importlib.util.find_spec('ok') is not None
@@ -39,8 +42,10 @@ class RunsTests(unittest.TestCase):
             vars(task).update(values)
             self.tasks.append(task)
         self.hotel, self.launcher = self.tasks
-        self.executor = NS(onetime_tasks=self.tasks, current_task=None)
+        self.executor, self.controller = NS(onetime_tasks=self.tasks, current_task=None), NS(is_task_pending=lambda task: task in self.pending)
+        self.pending = []
         self.enterContext(patch('ok.og.executor', self.executor, create=True))
+        self.enterContext(patch('ok.og.app', NS(start_controller=self.controller), create=True))
         self.runs = Runs()
 
     def start(self, task, at):
@@ -81,11 +86,57 @@ class RunsTests(unittest.TestCase):
     def test_entering_the_game_only_counts_when_it_fails(self):
         self.runs.tick()
         self.start(self.launcher, 10)
+        self.assertEqual((self.runs.running(), self.runs.launching()), (None, True))
         self.stop(self.launcher)
+        self.assertFalse(self.runs.launching())  # OK 没有发「启动结束」也一样
+        self.pending.append(self.hotel)
+        self.assertTrue(self.runs.launching())
         self.runs.tick()
         self.assertIsNone(self.runs.last())
         self.runs.told('Stopped', '启动白银之城')
         self.assertEqual((self.runs.last()[0], self.runs.last()[2]), (None, NOT_IN))
+        self.runs.failed('等待白银之城超时')
+        self.runs.told('Stopped', '启动白银之城')
+        self.assertEqual(self.runs.last()[2], '等待白银之城超时')
+
+    def launch(self, *alerts, stopped=True):
+        """开始启动，画面上依次出现这些提醒，然后没有进入游戏就结束了。"""
+        from src import log_overlay
+        self.pending.append(self.hotel)
+        self.runs.tick()
+        for lines in alerts:
+            log_overlay.alert(lines, 20.)
+            self.runs.tick()
+        self.pending.clear()
+        if stopped:
+            self.runs.told('Stopped', '启动白银之城')
+        self.runs.tick()
+
+    def test_a_wrong_window_size_stays_as_the_reason(self):
+        from src import log_overlay
+        from src.startup_resize import AGAIN, wrong
+        self.enterContext(patch.object(log_overlay, '_alert', ((), 0.)))
+        waits, parting = ((*wrong((800, 600)), (log_overlay.INFO, f'「分辨率」选 1920×1080，{then}')) for then in ('改好会自动继续', AGAIN))
+        for stopped in (True, False):  # OK 不一定发「已停止」
+            self.runs = Runs()
+            self.launch(waits, parting, stopped=stopped)
+            log_overlay.alert((), 0.)  # 电脑上的提醒收起来以后，原因还在
+            self.runs.tick()
+            self.assertEqual(self.runs.last()[0], None)
+            self.assertEqual(self.runs.last()[2], '分辨率不对：现在是 800×600，只认 16:9｜「分辨率」选 1920×1080，' + AGAIN)
+        self.runs = Runs()
+        self.launch(waits)  # 等的时候自己取消的，不会再自动继续
+        self.assertEqual(self.runs.last()[2], '分辨率不对：现在是 800×600，只认 16:9｜' + NOT_IN)
+
+    def test_a_window_put_right_or_an_old_warning_is_no_reason(self):
+        from src import log_overlay
+        from src.startup_resize import fixed, wrong
+        self.enterContext(patch.object(log_overlay, '_alert', ((), 0.)))
+        self.launch(wrong((800, 600)), fixed((1920, 1080)), stopped=False)
+        self.assertIsNone(self.runs.last())
+        log_overlay.alert(wrong((800, 600)), 20.)  # 上一次留在画面上的
+        self.launch(stopped=False)
+        self.assertIsNone(self.runs.last())
 
 
 @unittest.skipUnless(HAS_OK, '需要 OK')
@@ -95,7 +146,7 @@ class NeedTests(unittest.TestCase):
         self.service = PhoneService.__new__(PhoneService)
         self.running = object()
         self.service.runs = NS(running=lambda: self.running)
-        vars(self.service).update(launching=False, launch=None, launched_at=0, locked=False)
+        vars(self.service).update(launch=None, launched_at=None, locked=False)
 
     def test_what_the_task_asks_for_is_passed_on(self):
         from src import log_overlay
@@ -107,6 +158,16 @@ class NeedTests(unittest.TestCase):
         with patch.object(log_overlay, 'alerting', lambda: ((log_overlay.GOOD, '已进门'),)):
             self.assertIsNone(self.service._need())
 
+    def test_a_wrong_window_size_is_told_before_any_task_runs(self):
+        from src import log_overlay
+        from src.startup_resize import wrong
+        lines = (*wrong((800, 600)), (log_overlay.INFO, '请在游戏里改'))
+        self.running = None
+        with patch.object(log_overlay, 'alerting', lambda: lines), patch('src.phone.service.game_open', lambda: True):
+            for launched_at in (None, time.monotonic(), time.monotonic() - 60):  # 启动很久了也先说这个
+                self.service.launched_at = launched_at
+                self.assertEqual(self.service._need(), {'title': '分辨率不对：现在是 800×600，只认 16:9', 'text': '请在游戏里改'}, launched_at)
+
     def test_a_locked_pc_only_matters_during_a_run(self):
         self.service.locked = True
         self.assertIn('锁屏', self.service._need()['title'])
@@ -115,10 +176,13 @@ class NeedTests(unittest.TestCase):
 
     def test_a_slow_start_is_told_with_the_words_of_the_launcher(self):
         self.running = None
-        vars(self.service).update(launching=True, launched_at=time.monotonic(), launch='等待登录')
-        self.assertIsNone(self.service._need())
-        self.service.launched_at -= 60
-        self.assertEqual(self.service._need()['text'], '等待登录')
+        vars(self.service).update(launched_at=time.monotonic(), launch='等待登录')
+        with patch('src.phone.service.game_open', lambda: False):
+            self.assertIsNone(self.service._need())
+            self.service.launched_at -= 60
+            self.assertEqual(self.service._need()['text'], '等待登录')
+        with patch('src.phone.service.game_open', lambda: True):
+            self.assertEqual(self.service._need()['title'], '还没进入游戏')
 
 
 @unittest.skipUnless(HAS_OK, '需要 OK')
@@ -128,6 +192,8 @@ class SwitchTests(unittest.TestCase):
         opened, closing = [], threading.Event()
 
         class Server:
+            failed = []
+
             def __init__(self, *_more):
                 opened.append(self)
 
@@ -155,6 +221,74 @@ class SwitchTests(unittest.TestCase):
         phone.set_on(False)
         wait(lambda: phone._thread is None)
         self.assertIsNone(phone.server)
+
+
+@unittest.skipUnless(HAS_OK and importlib.util.find_spec('uvicorn'), '需要 OK 和助手自带的网络库')
+class RetryTests(unittest.TestCase):
+    """Tailscale 的地址用 127.0.0.2 代替，端口先被别人占着。"""
+
+    def setUp(self):
+        from src.phone import addresses, service
+        self.phone = service.PhoneService(threading.Event(), {service.ON: True}, lambda: list(self.places), addresses.allowed, 0)
+        self.places, self.limit = [(addresses.LOCAL, '127.0.0.1'), (addresses.TAILSCALE, '127.0.0.2')], service.RETRIES
+        self.other = socket.create_server(('127.0.0.2', 0))
+        self.phone._port = self.other.getsockname()[1]
+        self.addCleanup(self.other.close)
+        self.addCleanup(self.phone._close)
+        self.phone._follow_addresses()
+
+    def reachable(self):
+        return [address for _, address in self.places if self.answers(address)]
+
+    def answers(self, address):
+        try:
+            line = HTTPConnection(address, self.phone._port, timeout=5)
+            line.request('GET', '/')
+            return line.getresponse().status == 200
+        except OSError:
+            return False
+        finally:
+            line.close()
+
+    def test_an_address_that_failed_is_tried_again_until_it_opens(self):
+        server = self.phone.server
+        self.assertEqual([kind for kind, _ in server.urls], ['这台电脑'])
+        self.assertIn('Tailscale 127.0.0.2 没能打开', self.phone.status)
+        self.assertIn('正在重试', self.phone.status)
+        self.phone._follow_addresses()
+        self.assertIs(self.phone.server, server)  # 还打不开时，连着的网页不受影响
+        self.assertTrue(self.answers('127.0.0.1'))
+        self.other.close()
+        self.phone._follow_addresses()
+        self.assertEqual((self.reachable(), self.phone.status), (['127.0.0.1', '127.0.0.2'], ''))
+        server = self.phone.server
+        self.phone._follow_addresses()
+        self.assertIs(self.phone.server, server)
+
+    def test_it_gives_up_after_a_while_and_says_so(self):
+        from src.phone import service
+        tried = []
+        with patch.object(service, 'problem', lambda *where: tried.append(where) or OSError(10048, '')):
+            for _ in range(self.limit + 5):
+                self.phone._follow_addresses()
+        self.assertEqual(len(tried), self.limit)
+        self.assertIn('不再重试', self.phone.status)
+        self.assertNotIn('正在重试', self.phone.status)
+        self.other.close()
+        self.phone._follow_addresses()
+        self.assertEqual(self.reachable(), ['127.0.0.1'])
+        self.places.pop()  # 地址变了，重新开始算
+        self.phone._follow_addresses()
+        self.assertIn('Tailscale 没有连接', self.phone.status)
+
+    def test_nothing_is_open_when_every_address_fails_and_it_recovers(self):
+        self.places[:] = self.places[1:]
+        self.phone._follow_addresses()
+        self.assertIsNone(self.phone.server)
+        self.assertIn('没能打开', self.phone.status)
+        self.other.close()
+        self.phone._follow_addresses()
+        self.assertEqual((self.reachable(), self.phone.status), (['127.0.0.2'], ''))
 
 
 class FeedTests(unittest.TestCase):
@@ -197,6 +331,42 @@ class PictureTests(unittest.TestCase):
         for area in (None, broken, lambda _width, _height: []):
             with patch('ok.og.config', {'blur_area': area}, create=True), self.assertRaises(picture.NoPicture):
                 picture.jpeg(self.frame)
+
+
+@unittest.skipUnless(HAS_OK, '需要 OK')
+class PictureTimeTests(unittest.TestCase):
+    def setUp(self):
+        from src.phone.service import PhoneService
+        self.taken = []
+        method = NS(connected=lambda: True, get_frame=lambda busy_wait=0: self.taken.append(1) or 'fresh')
+        self.executor = NS(_last_frame='kept', _last_frame_time=1000.)
+        self.enterContext(patch('ok.og.executor', self.executor, create=True))
+        self.enterContext(patch('ok.og.device_manager', NS(capture_method=method), create=True))
+        self.enterContext(patch('src.phone.picture.jpeg', str.encode))
+        self.running, self.service = object(), PhoneService.__new__(PhoneService)
+        self.service.runs = NS(running=lambda: self.running, launching=lambda: False)
+
+    def test_a_kept_picture_keeps_the_time_it_was_taken(self):
+        first = self.service.picture()
+        with patch('time.time', lambda: 5000.):  # 任务暂停了很久，画面没有换过
+            self.assertEqual(self.service.picture(), first)
+        self.assertEqual(first['at'], text_of(1000.))
+        self.executor._last_frame_time = 1003.
+        self.assertEqual(self.service.picture()['at'], text_of(1003.))
+        self.assertFalse(self.taken)  # 没有为此多截一张
+
+    def test_an_unknown_time_is_not_made_up(self):
+        for value in (0, None):
+            self.executor._last_frame_time = value
+            self.assertIsNone(self.service.picture()['at'])
+        del self.executor._last_frame_time
+        self.assertIsNone(self.service.picture()['at'])
+
+    def test_without_a_task_a_new_one_is_taken_and_timed(self):
+        self.running = None
+        with patch('time.time', lambda: 5000.):
+            self.assertEqual(self.service.picture()['at'], text_of(5000.))
+        self.assertEqual(len(self.taken), 1)
 
 
 class PageTests(unittest.TestCase):

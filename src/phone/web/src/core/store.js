@@ -1,4 +1,4 @@
-import { current, follow, leave, pair } from '../pc/link.js';
+import { current, follow, leave, onPairingChange, pair } from '../pc/link.js';
 import { clockOffset } from '../logic/time.js';
 
 /** status: new (not paired), connecting, online, offline. offset: how far the clock of this device is behind the PC's, in ms. */
@@ -12,6 +12,7 @@ export const now = () => Date.now() + state.offset;
 export const today = () => (state.snapshot?.time ?? new Date().toISOString()).slice(0, 10);
 
 let stop = () => {}, shown; // shown: the key of the pairing that the snapshot came with.
+onPairingChange(connect);
 export function connect() {
   stop();
   const key = current()?.key;

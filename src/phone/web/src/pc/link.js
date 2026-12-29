@@ -4,10 +4,26 @@ const NEWS_MS = 40000, LOOK_MS = 15000, RETRY_MS = 4000, QUICK_MS = 300;
 const SILENT = '电脑没有回答。请确认它开着，Tailscale 和 ok-sp 都在运行，ok-sp 的「手机远程」是打开的。';
 
 let paired = null; // For a browser that keeps nothing.
-const read = name => { try { return JSON.parse(localStorage.getItem(name)); } catch { return null; } };
+function read(name, unavailable = null) {
+  let raw;
+  try { raw = localStorage.getItem(name); } catch { return unavailable; }
+  // A readable empty or malformed entry must not restore a pairing from this tab.
+  try { return JSON.parse(raw); } catch { return null; }
+}
 const write = (name, value) => { try { value === null ? localStorage.removeItem(name) : localStorage.setItem(name, JSON.stringify(value)); } catch { /* It lasts until the page is closed. */ } };
-export const current = () => read(KEPT) ?? paired;
+export function current() {
+  paired = read(KEPT, paired);
+  return paired;
+}
 const keep = value => { paired = value; write(KEPT, value); };
+
+export function onPairingChange(refresh) {
+  addEventListener('storage', event => {
+    if (event.key !== KEPT && event.key !== null) return;
+    paired = null;
+    refresh();
+  });
+}
 
 /** What the PC lists this browser as. */
 function browserName(agent = navigator.userAgent) {

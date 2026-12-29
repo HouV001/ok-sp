@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 const src = pathToFileURL(`${process.argv[2]}/src/`).href, kept = new Map(), real = setTimeout;
 const asked = [], waiting = new Set(); // 测试还没拿走的请求，和还没回答的请求。
 const put = (name, value) => Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+let changed;
+put('addEventListener', (name, callback) => { if (name === 'storage') changed = callback; });
 put('setTimeout', (run, ms) => real(run, Math.min(ms, 5)));
 put('localStorage', { getItem: name => kept.get(name) ?? null, setItem: (name, value) => kept.set(name, value), removeItem: name => kept.delete(name) });
 const line = { textContent: '', classList: { add() {}, remove() {} } };
@@ -67,4 +69,40 @@ test('取消配对以后再配对，以前问的画面不显示', async () => {
 test('正在取消时另一个标签页重新配对，新的配对留着', async () => {
   await online('h'); const ending = store.forget(), leaving = await next('/v1/leave h'); pairInAnotherTab('i');
   leaving.reply({ ok: true }); await ending; assert.equal(pairedWith(), 'i'); assert.equal(store.state.snapshot, null); await next('/v1/state i');
+});
+test('本页配对，另一页换配对后清除，迟到的画面和进度都不再显示', async () => {
+  const late = await online('j');
+  const entering = store.enter('246810');
+  (await next('/v1/pair j')).reply({ ok: true, key: 'k', name: '电脑' });
+  await entering;
+  late.picture.reply(FORGOTTEN); late.state.reply(FORGOTTEN);
+  (await next('/v1/state k')).reply(state('SEEN'));
+  (await next('/v1/picture k')).reply(image('SEEN'));
+  const picture = await next('/v1/picture k'), status = await next('/v1/state k');
+  assert.match(drawn(), /SEEN/);
+  pairInAnotherTab('l');
+  kept.delete('oksp-paired');
+  assert.equal(pairedWith(), undefined);
+  changed({ key: 'oksp-paired' });
+  assert.equal(store.state.snapshot, null);
+  assert.doesNotMatch(drawn(), /SEEN/);
+  picture.reply(image('LATE')); status.reply(state('LATE')); await settle();
+  assert.doesNotMatch(drawn(), /LATE/);
+  assert.equal(running(), undefined);
+  assert.equal(store.state.status, 'new');
+});
+test('浏览器禁用存储时仍能在本页临时配对，取消即清除', async () => {
+  const saved = globalThis.localStorage;
+  const denied = () => { throw new Error('禁止存储'); };
+  try {
+    put('localStorage', { getItem: denied, setItem: denied, removeItem: denied });
+    const pairing = link.pair('246810');
+    (await next('/v1/pair ')).reply({ ok: true, key: 'm', name: '电脑' });
+    await pairing;
+    assert.equal(pairedWith(), 'm');
+    const leaving = link.leave();
+    (await next('/v1/leave m')).reply({ ok: true });
+    await leaving;
+    assert.equal(pairedWith(), undefined);
+  } finally { put('localStorage', saved); }
 });

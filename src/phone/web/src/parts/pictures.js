@@ -8,11 +8,12 @@ import { big, note } from './ui.js';
 
 const PACE = 3000;
 const latest = { src: null, at: null, error: null }; // The last picture, and why there is no newer one.
-let looking = false, asked = false;
+let looking = false, asked = false, turn = 0; // turn: goes on when what was asked for before no longer counts.
 
 const wanted = () => state.status === 'online' && !document.hidden && state.snapshot?.game === 'open' && isRunning(state.snapshot);
 async function take() {
-  const reply = await picture();
+  const mine = turn, reply = await picture();
+  if (mine !== turn) return;
   if (reply.ok && isPicture(reply.image)) Object.assign(latest, { src: reply.image, at: reply.at, error: null });
   else latest.error = reply.error ?? '画面没能取到。';
 }
@@ -32,7 +33,7 @@ async function look() {
 async function once() { asked = true; render(); await take(); asked = false; render(); }
 
 onRender(({ status, snapshot }) => {
-  if (status === 'new' || snapshot && snapshot.game !== 'open') Object.assign(latest, { src: null, at: null, error: null });
+  if (status === 'new' || snapshot && snapshot.game !== 'open') { turn++; Object.assign(latest, { src: null, at: null, error: null }); }
   if (wanted()) void look();
 });
 

@@ -1,5 +1,5 @@
 import { h } from '../core/dom.js';
-import { forget, now, today as day } from '../core/store.js';
+import { forget, now, onRender, render, today as day } from '../core/store.js';
 import { dayAndTime } from '../logic/time.js';
 import { reasonLines, shortName, stepRows, topView } from '../logic/view.js';
 import { drawPicture } from '../parts/pictures.js';
@@ -13,9 +13,14 @@ const info = run => run.info.length ? h('section', { key: 'info' }, title('进�
 const said = run => run.lines.length ? h('section', { key: 'said' }, title('刚才在做'), plate(h('div', { class: 'log' }, run.lines.map(line => h('p', { key: `${line.at} ${line.text}` }, h('time', {}, line.at), h('span', { 'data-tone': line.tone }, line.text)))))) : null;
 const last = one => h('section', { key: 'last' }, title(`上一次：${shortName(one.name)}`, dayAndTime(one.endedAt, day())), h('div', { class: 'plate padded say-lines' }, reasonLines(one.text).map((line, i) => h('p', { key: String(i) }, line))));
 
-function leave() {
-  if (confirm('取消配对？这个浏览器以后要再用，需要重新填配对码。')) void forget();
+let leaving = false, problem = null; // Why it is still paired although somebody wanted to end that.
+async function leave() {
+  if (!confirm('取消配对？这个浏览器以后要再用，需要重新填配对码。')) return;
+  leaving = true; render();
+  problem = await forget();
+  leaving = false; render();
 }
+onRender(({ status }) => { if (status === 'new') problem = null; });
 
 export function today(snapshot) {
   const view = topView(snapshot, now()), { run, queue, pc } = snapshot;
@@ -28,5 +33,5 @@ export function today(snapshot) {
       (run || snapshot.launching) && queue.length ? note(`后面还有：${queue.map(shortName).join('、')}`) : null),
     h('div', { class: 'col' },
       run ? [steps(run.steps), info(run), said(run)] : view.mode === 'idle' && snapshot.last ? steps(snapshot.last.steps) : null,
-      h('section', { class: 'end', key: 'end' }, note('现在只能看。开始、停止和改设置，请在电脑上做。'), big('取消配对', leave, { kind: 'plain' }))));
+      h('section', { class: 'end', key: 'end' }, note('现在只能看。开始、停止和改设置，请在电脑上做。'), problem ? note(`没有取消配对，连上以后可以再试。${problem}`, 'bad') : null, big(leaving ? '正在取消…' : '取消配对', leave, { kind: 'plain', disabled: leaving }))));
 }

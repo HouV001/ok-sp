@@ -8,6 +8,8 @@ const read = name => { try { return JSON.parse(localStorage.getItem(name)); } ca
 const write = (name, value) => { try { value === null ? localStorage.removeItem(name) : localStorage.setItem(name, JSON.stringify(value)); } catch { /* It lasts until the page is closed. */ } };
 export const current = () => read(KEPT) ?? paired;
 const keep = value => { paired = value; write(KEPT, value); };
+/** Forgets the pairing with this key. One that another tab has made meanwhile stays. Answers whether there is none left. */
+const drop = key => { if (current()?.key === key) keep(null); return !current(); };
 
 /** What the PC lists this browser as. */
 function browserName(agent = navigator.userAgent) {
@@ -40,9 +42,11 @@ export async function pair(code) {
   if (reply.ok) keep({ key: reply.key, name: reply.name });
   return reply;
 }
+/** The key is kept until the PC has let go of it. Otherwise it would go on listing this browser. */
 export async function leave() {
-  await call('POST', '/v1/leave', {}, LOOK_MS);
-  keep(null);
+  const key = current()?.key, reply = await call('POST', '/v1/leave', {}, LOOK_MS);
+  if (reply.ok || reply.forgotten) drop(key);
+  return reply;
 }
 export const picture = () => call('GET', '/v1/picture', null, LOOK_MS);
 
@@ -53,7 +57,7 @@ export function follow(tell) {
   let mine = true, after = '', misses = 0;
   void (async () => {
     while (mine) {
-      const reply = await call('GET', `/v1/state?after=${encodeURIComponent(after)}`, null, NEWS_MS);
+      const key = current()?.key, reply = await call('GET', `/v1/state?after=${encodeURIComponent(after)}`, null, NEWS_MS);
       if (!mine) return;
       if (reply.ok) {
         misses = 0;
@@ -61,7 +65,8 @@ export function follow(tell) {
         tell({ status: 'online', ...(reply.snapshot && { snapshot: reply.snapshot }), reason: null });
         continue;
       }
-      if (reply.forgotten) { keep(null); tell({ status: 'new', snapshot: null, reason: reply.error }); return; }
+      if (reply.forgotten && drop(key)) { tell({ status: 'new', snapshot: null, reason: reply.error }); return; }
+      if (reply.forgotten) { after = ''; continue; } // Another tab has paired again.
       after = '';
       // One miss is normal when a phone changes from Wi-Fi to mobile data.
       const first = ++misses === 1;

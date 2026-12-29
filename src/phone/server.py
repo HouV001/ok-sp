@@ -16,6 +16,7 @@ log = logging.getLogger('ok')
 MAX_BODY = 4 * 1024
 MAX_CONNECTIONS = 48
 PATIENCE = 25  # 没有变化时，最多等这么多秒再回答
+FORGOTTEN = 401, {'ok': False, 'forgotten': True, 'error': '电脑不认识这个设备，请重新配对。'}
 
 
 def text_of(seconds):
@@ -123,20 +124,21 @@ class PhoneServer:
             return 200, {'ok': True, 'key': key, 'name': self.backend.name} if key else {'ok': False, 'error': problem}
         device = self._device(request)
         if device is None:
-            return 401, {'ok': False, 'forgotten': True, 'error': '电脑不认识这个设备，请重新配对。'}
+            return FORGOTTEN
         if route == ('GET', '/v1/state'):
             rev, snapshot = await asyncio.to_thread(self.backend.feed.wait, request.query_params.get('after', ''), PATIENCE,
                                                     lambda: self._closing.is_set() or self._device(request) is None)
             if self._device(request) is None:  # 等的时候被移除了，马上告诉它
-                return 401, {'ok': False, 'forgotten': True, 'error': '电脑不认识这个设备，请重新配对。'}
+                return FORGOTTEN
             moment = now_text()
             reply = {'ok': True, 'time': moment, 'rev': rev}
             return 200, {**reply, 'snapshot': {'time': moment, **snapshot}} if snapshot is not None else reply
         if route == ('GET', '/v1/picture'):
             try:
-                return 200, {'ok': True, **await asyncio.to_thread(self.backend.picture)}
+                shot = await asyncio.to_thread(self.backend.picture)
             except ValueError as error:  # 游戏没开、UID 没遮住：说明原因，不发画面
                 return 200, {'ok': False, 'error': str(error)}
+            return (200, {'ok': True, **shot}) if self._device(request) is not None else FORGOTTEN  # 取画面的时候被移除了，不发
         if route == ('POST', '/v1/leave'):
             self.pairing.remove(device['id'])
             return 200, {'ok': True}

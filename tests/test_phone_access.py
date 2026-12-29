@@ -2,8 +2,10 @@
 import importlib.util
 import json
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
+from types import SimpleNamespace as NS
 
 from src.phone import addresses
 from src.phone.pairing import CODE_LIFETIME, DEVICES, MAX_ATTEMPTS, Pairing
@@ -75,7 +77,11 @@ class Backend:
         self.pictures += 1
         if self.refuses:
             raise ValueError(self.refuses)
+        self.meanwhile()
         return {'at': 'x', 'image': 'data:image/jpeg;base64,'}
+
+    def meanwhile(self):
+        """取画面的时候，电脑上发生的事。"""
 
 
 @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('uvicorn', 'starlette')), '需要助手自带的网络库')
@@ -120,6 +126,30 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(json.loads(self.ask('GET', '/v1/picture', key=key)[1]), {'ok': False, 'error': self.backend.refuses})
         self.ask('POST', '/v1/leave', {}, key)
         self.assertEqual(self.ask('GET', '/v1/state', key=key)[0], 401)
+
+    def test_a_device_removed_while_it_waits_is_told_at_once(self):
+        waiting = threading.Event()
+
+        def wait(_after, _patience, over):
+            waiting.set()
+            end = time.monotonic() + 5
+            while not over() and time.monotonic() < end:
+                time.sleep(.01)
+            return '1.2', {'pc': {'name': '电脑'}}
+        self.backend.feed = NS(wait=wait, wake=lambda: None)
+        key, began = self.paired(), time.monotonic()
+        threading.Thread(target=lambda: (waiting.wait(5), self.pairing.remove(self.pairing.find(key)['id']))).start()
+        status, body, _ = self.ask('GET', '/v1/state?after=1.1', key=key)
+        self.assertEqual((status, json.loads(body)['forgotten']), (401, True))
+        self.assertNotIn('snapshot', json.loads(body))
+        self.assertLess(time.monotonic() - began, 2)
+
+    def test_a_device_removed_while_its_picture_is_taken_gets_none(self):
+        key = self.paired()
+        self.backend.meanwhile = lambda: self.pairing.remove(self.pairing.find(key)['id'])
+        status, body, _ = self.ask('GET', '/v1/picture', key=key)
+        self.assertEqual((status, self.backend.pictures), (401, 1))
+        self.assertNotIn('image', json.loads(body))
 
     def test_there_is_nothing_to_operate_the_pc_with(self):
         key = self.paired()

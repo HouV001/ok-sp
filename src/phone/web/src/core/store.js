@@ -31,8 +31,10 @@ export async function enter(code) {
   connect();
   return null;
 }
+/** Answers what stood in the way, or null. Then this browser is still paired, and it can be tried again. */
 export async function forget() {
   stop();
-  await leave();
+  const reply = await leave();
   connect();
+  return reply.ok || reply.forgotten ? null : reply.error ?? '电脑没有回答。';
 }

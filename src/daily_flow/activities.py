@@ -426,13 +426,27 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
         latest = frame
         return frame
 
-    def resume_wait(blocked_at):
-        # 红藤已提交后的等待、新手牌确认到首次点击的上限：遮挡恢复只顺延暂停时长，不重开整段等待（#65、#146）。
-        # 其余沿用原规则重算。
+    def pause_window(blocked) -> str | None:
+        nonlocal changed, last_seen, previous, result_before
+        blocked_at = monotonic()
+        try:
+            window_retry.pause(blocked)
+        except RetryExhausted as error:
+            if mode == 'vine' and hasattr(task, 'vine_cut_short'):
+                task.vine_cut_short = True
+            return str(error)
         resumed = monotonic()
+        # 红藤已提交后的等待、新手牌确认到首次点击的上限：遮挡恢复只顺延暂停时长，不重开整段等待（#65、#146）。
         if mode == 'vine' and (pending_hand is not None or fresh_hand):
-            return changed + (resumed - blocked_at), resumed
-        return resumed, resumed
+            changed += resumed - blocked_at
+        else:
+            changed = resumed
+        last_seen = resumed
+        # 窗口遮挡不延长任务总时限。已发送操作仍等回执，不沿用中断前的候选帧。
+        if mode == 'vine':
+            discard_candidates(0.)
+        else:
+            previous = result_before = None
 
     def recheck():
         frame = read_frame()
@@ -462,13 +476,16 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
         return True
 
     def resume(pause):
-        nonlocal changed, last_seen, idle_tick, previous, result_before, stage_proposed, started, deadline
-        nonlocal vine_new_hand_reads, list_candidate
+        nonlocal changed, last_seen, idle_tick, started, deadline
         started += pause
         deadline += pause
         changed += pause
         last_seen += pause
         idle_tick += pause
+        discard_candidates(pause)
+
+    def discard_candidates(pause):
+        nonlocal previous, result_before, stage_proposed, vine_new_hand_reads, list_candidate
         if pending_hand:
             pending_hand.resume()
         vine_new_hand_reads = 0
@@ -532,15 +549,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
         try:
             frame = read_frame()
         except WindowTemporarilyBlocked as blocked:
-            blocked_at = monotonic()
-            previous = result_before = None
-            try:
-                window_retry.pause(blocked)
-            except RetryExhausted as error:
-                return str(error)
-            changed, last_seen = resume_wait(blocked_at)
-            if pending_hand:
-                pending_hand.resume()
+            if stop := pause_window(blocked):
+                return stop
             continue
         if not checked:
             if not features.check_size(frame) or any(not features.feature_exists(k) for k in templates):
@@ -795,7 +805,16 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
             starting = False
         if page != 'result':
             result_before = None
-        guard()
+        # 红藤识别期间也可能切出游戏。只重进取帧循环，不能拿旧决定继续点。
+        try:
+            guard()
+        except WindowTemporarilyBlocked as blocked:
+            if mode != 'vine':
+                # 咖啡识别会提前标记制作状态，按键尚未发出时保留原停止行为。
+                raise
+            if stop := pause_window(blocked):
+                return stop
+            continue
         now = monotonic()
         elapsed = now-changed
         buttons = state.get('retry_buttons')
@@ -817,13 +836,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 guard()
                 native.send_reward_esc(lambda: guard(holding=True))
             except WindowTemporarilyBlocked as blocked:
-                blocked_at = monotonic()
-                previous = result_before = None
-                try:
-                    window_retry.pause(blocked)
-                except RetryExhausted as error:
-                    return str(error)
-                changed, last_seen = resume_wait(blocked_at)
+                if stop := pause_window(blocked):
+                    return stop
                 continue
             player.escape_sent()
             window_retry.clear()
@@ -1449,13 +1463,8 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 else:
                     native.click_client('activity_'+page, point, guard)
             except WindowTemporarilyBlocked as blocked:
-                blocked_at = monotonic()
-                previous = result_before = None
-                try:
-                    window_retry.pause(blocked)
-                except RetryExhausted as error:
-                    return str(error)
-                changed, last_seen = resume_wait(blocked_at)
+                if stop := pause_window(blocked):
+                    return stop
                 continue
             except Reconnected:
                 continue

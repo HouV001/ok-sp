@@ -1,4 +1,4 @@
-"""手机远程谁能进来、能看到什么：配对码、密钥、地址、来源。只在本机开一个临时端口，不碰游戏。"""
+"""手机远程谁能进来、能看到和能做什么：配对码、密钥、地址、来源。只在本机开一个临时端口，不碰游戏。"""
 import importlib.util
 import json
 import shutil
@@ -75,9 +75,15 @@ class Backend:
     name, feed = '电脑', Feed()
 
     def __init__(self):
-        self.pictures, self.refuses = 0, ''
+        self.pictures, self.refuses, self.asked, self.runs = 0, '', [], NS(list=[{'id': 'a'}])
 
-    def picture(self):
+    def act(self, command):
+        self.asked.append(command)
+        if self.refuses:
+            raise ValueError(self.refuses)
+        return {}
+
+    def picture(self, _run=''):
         self.pictures += 1
         self.meanwhile()
         if self.refuses:
@@ -114,18 +120,19 @@ class ServerTests(unittest.TestCase):
         return json.loads(body)['key']
 
     def test_nothing_is_told_without_a_key(self):
-        for method, path in (('GET', '/v1/state'), ('GET', '/v1/picture'), ('POST', '/v1/leave')):
+        for method, path in (('GET', '/v1/state'), ('GET', '/v1/picture'), ('GET', '/v1/runs'), ('POST', '/v1/command'), ('POST', '/v1/leave')):
             for key in (None, 'f' * 64):
                 status, body, _ = self.ask(method, path, {}, key)
                 self.assertEqual(status, 401)
                 self.assertTrue(json.loads(body)['forgotten'])
-        self.assertFalse(self.backend.pictures)
+        self.assertFalse(self.backend.pictures or self.backend.asked)
 
     def test_a_paired_device_sees_until_it_leaves(self):
         key = self.paired()
         self.assertEqual(json.loads(self.ask('GET', '/v1/state?after=', key=key)[1])['snapshot']['pc']['name'], '电脑')
         self.assertNotIn('snapshot', json.loads(self.ask('GET', '/v1/state?after=1.1', key=key)[1]))
         self.assertTrue(json.loads(self.ask('GET', '/v1/picture', key=key)[1])['image'])
+        self.assertEqual(json.loads(self.ask('GET', '/v1/runs', key=key)[1])['runs'], [{'id': 'a'}])
         self.backend.refuses = '没能遮住 UID，这张画面不发。'
         self.assertEqual(json.loads(self.ask('GET', '/v1/picture', key=key)[1]), {'ok': False, 'error': self.backend.refuses})
         self.ask('POST', '/v1/leave', {}, key)
@@ -148,6 +155,22 @@ class ServerTests(unittest.TestCase):
         self.assertNotIn('snapshot', json.loads(body))
         self.assertLess(time.monotonic() - began, 2)
 
+    def test_a_device_removed_before_its_command_has_come_is_not_obeyed(self):
+        key, body = self.paired(), json.dumps({'cmd': 'stop'}).encode()
+        line = HTTPConnection('127.0.0.1', self.server.port, timeout=10)
+        self.addCleanup(line.close)
+        line.putrequest('POST', '/v1/command')
+        line.putheader('Authorization', f'Bearer {key}')
+        line.putheader('Content-Length', str(len(body)))
+        found, once = self.pairing.find, threading.Event()
+        self.pairing.find = lambda one: (found(one), once.set())[0]
+        line.endheaders(body[:4])
+        self.assertTrue(once.wait(5))  # 已经认出它了，还在等请求的后半截
+        self.pairing.remove(found(key)['id'])
+        line.send(body[4:])
+        self.assertEqual(line.getresponse().status, 401)
+        self.assertEqual(self.backend.asked, [])
+
     def test_a_device_removed_while_its_picture_is_taken_gets_none(self):
         for self.backend.refuses in ('', '这一帧没能遮住 UID'):  # 没取成的原因也不告诉它
             key, before = self.paired(), self.backend.pictures
@@ -158,18 +181,23 @@ class ServerTests(unittest.TestCase):
             self.assertNotIn('image', json.loads(body))
             self.assertNotIn(self.backend.refuses or 'image', body.decode())
 
-    def test_there_is_nothing_to_operate_the_pc_with(self):
+    def test_there_is_one_way_to_have_something_done(self):
         key = self.paired()
-        for method, path in (('POST', '/v1/command'), ('POST', '/v1/state'), ('POST', '/v1/picture'), ('PUT', '/v1/state'), ('DELETE', '/v1/leave')):
+        for method, path in (('GET', '/v1/command'), ('POST', '/v1/state'), ('POST', '/v1/runs'), ('PUT', '/v1/command'), ('DELETE', '/v1/runs')):
             self.assertEqual(self.ask(method, path, {'cmd': 'run'}, key)[0], 404, (method, path))
-        self.assertFalse(self.backend.pictures)
+        self.assertFalse(self.backend.asked)
+        self.assertEqual(json.loads(self.ask('POST', '/v1/command', {'cmd': 'stop'}, key)[1]), {'ok': True})
+        self.backend.refuses = '请先在电脑上确认一次。'
+        self.assertEqual(json.loads(self.ask('POST', '/v1/command', {'cmd': 'run'}, key)[1]), {'ok': False, 'error': self.backend.refuses})
+        self.assertEqual(self.backend.asked, [{'cmd': 'stop'}, {'cmd': 'run'}])
 
     def test_other_pages_and_borrowed_names_are_refused(self):
         key = self.paired()
         for headers in ({'Origin': 'https://example.com'}, {'Origin': f'http://127.0.0.1:{self.server.port + 1}'}, {'Origin': 'null'}, {'Host': 'example.com'},
                         {'Host': f'example.com:{self.server.port}'}):
             self.assertEqual(self.ask('GET', '/v1/picture', key=key, **headers)[0], 403, headers)
-        self.assertFalse(self.backend.pictures)
+            self.assertEqual(self.ask('POST', '/v1/command', {'cmd': 'run'}, key, **headers)[0], 403, headers)
+        self.assertFalse(self.backend.pictures or self.backend.asked)
         self.assertEqual(self.ask('GET', '/v1/picture', key=key, Origin=f'http://{self.host}')[0], 200)
 
     def test_strange_bodies_and_paths_do_no_harm(self):
@@ -198,9 +226,6 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(again.port, port)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
 @unittest.skipUnless(shutil.which('node'), '需要 Node.js')
 class PageTests(unittest.TestCase):
     def test_late_answers_of_an_old_pairing_count_for_nothing(self):
@@ -211,4 +236,8 @@ class PageTests(unittest.TestCase):
             run = subprocess.run([shutil.which('node'), str(Path(__file__).with_name('phone_web.mjs')), folder],
                                  capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('pass 7', run.stdout)
+        self.assertIn('pass 8', run.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

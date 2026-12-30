@@ -44,7 +44,7 @@ def problem(address, port):
 
 
 class PhoneServer:
-    """backend 提供 feed（状态）、picture()（画面）和 name。places 是 addresses.find 的结果。"""
+    """backend 提供 feed（状态）、picture(哪一次运行)（画面）、runs.list（记录）、act(要做的事) 和 name。places 是 addresses.find 的结果。"""
 
     def __init__(self, backend, pairing, places, port, allowed=addresses.allowed):
         self.backend, self.pairing, self.allowed = backend, pairing, allowed
@@ -133,10 +133,16 @@ class PhoneServer:
             moment = now_text()
             reply = {'ok': True, 'time': moment, 'rev': rev}
             return 200, {**reply, 'snapshot': {'time': moment, **snapshot}} if snapshot is not None else reply
-        if route == ('GET', '/v1/picture'):
+        if route == ('GET', '/v1/runs'):
+            return 200, {'ok': True, 'runs': self.backend.runs.list}
+        if route in (('GET', '/v1/picture'), ('POST', '/v1/command')):
+            looks = route[0] == 'GET'
+            do, what = (self.backend.picture, request.query_params.get('run', '')) if looks else (self.backend.act, await _body(request))
+            if self._device(request) is None:  # 请求还没收完就被移除了，不照做
+                return FORGOTTEN
             try:
-                reply = {'ok': True, **await asyncio.to_thread(self.backend.picture)}
-            except ValueError as error:  # 游戏没开、UID 没遮住：说明原因，不发画面
+                reply = {'ok': True, **await asyncio.to_thread(do, what)}
+            except ValueError as error:  # 游戏没开、UID 没遮住、要先在电脑上确认：说明原因
                 reply = {'ok': False, 'error': str(error)}
             return (200, reply) if self._device(request) is not None else FORGOTTEN  # 取画面的时候被移除了，什么也不发
         if route == ('POST', '/v1/leave'):

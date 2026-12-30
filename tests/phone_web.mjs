@@ -106,3 +106,17 @@ test('浏览器禁用存储时仍能在本页临时配对，取消即清除', as
     assert.equal(pairedWith(), undefined);
   } finally { put('localStorage', saved); }
 });
+test('浏览器能看不能存时，配对在关掉这一页以前有效', async () => {
+  const saved = globalThis.localStorage;
+  try {
+    put('localStorage', { ...saved, setItem: () => { throw new Error('存不下'); } });
+    const pairing = link.pair('246810');
+    (await next('/v1/pair ')).reply({ ok: true, key: 'n', name: '电脑' });
+    await pairing;
+    assert.equal(pairedWith(), 'n');
+    const leaving = link.leave();
+    (await next('/v1/leave n')).reply({ ok: true });
+    await leaving;
+    assert.equal(pairedWith(), undefined);
+  } finally { put('localStorage', saved); }
+});

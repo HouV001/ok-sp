@@ -88,10 +88,14 @@ class PhoneServer:
             for one in self._sockets:
                 one.close()
 
-    def close(self):
+    def stop(self):
+        """不再接受连接。不等它收完尾。"""
         self._closing.set()
         self.backend.feed.wake()
         self._server.should_exit = True
+
+    def close(self):
+        self.stop()
         self._thread.join(4)
 
     async def _app(self, scope, receive, send):

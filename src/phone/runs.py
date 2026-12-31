@@ -18,6 +18,8 @@ FIELDS = {'id', 'name', 'startedAt', 'endedAt', 'state', 'text', 'steps', 'pictu
 
 
 class Runs:
+    _known = ()
+
     def __init__(self, folder=FOLDER):
         self.folder, self._failed_at, self._lock = Path(folder), 0, threading.Lock()
         self._seen, self._ends, self._ending, self._frame = None, {}, [], None
@@ -28,10 +30,11 @@ class Runs:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             self.list = []
 
-    @staticmethod
-    def _tasks():
+    def _tasks(self):
+        """助手退出时，OK 会先清空任务表。那时用清空以前的，最后停下的才认得出来。"""
         from ok import og
-        return list(getattr(og.executor, 'onetime_tasks', None) or ())
+        self._known = list(getattr(og.executor, 'onetime_tasks', None) or self._known)
+        return self._known
 
     def running(self):
         from ok import og
@@ -94,8 +97,21 @@ class Runs:
                 self._not_in()
             self._before, self._blocked = None, ()
 
-    def tick(self):
-        """约半秒一次。打开「手机远程」以前跑完的不算。"""
+    def finish(self, leaving):
+        """手机远程要关了。刚停下的照样等通知到齐再记，最多等 SETTLES 秒，到时候有什么记什么。
+
+        leaving 是助手要退出：正在收尾的那一个也等一下，它马上就停。只是关掉开关的话，正在跑的不等。
+        """
+        end = time.monotonic() + SETTLES
+        while True:
+            last = time.monotonic() >= end
+            self.tick(last)
+            if last or not self._ending and not (leaving and self.running()):
+                return
+            time.sleep(.05)
+
+    def tick(self, last=False):
+        """约半秒一次。打开「手机远程」以前跑完的不算。last 是以后不会再来了，不再等通知。"""
         from src.phone import picture
         self._follow_launch()
         tasks, running, now = self._tasks(), self.running(), time.time()
@@ -113,7 +129,7 @@ class Runs:
             self._frame = running, running.start_time, frame
         for one in list(self._ending):
             task, started, ended, info, how, frame = one
-            if now - ended > SETTLES or task.enabled:
+            if last or now - ended > SETTLES or task.enabled:
                 self._ending.remove(one)
                 # 再排队时 OK 会清空任务信息，所以结论用停下时记住的。已经又跑起来的，只用当时那一份。
                 self._add(str(task.name), started, ended, *(how if task.start_time != started else self._how(task, info)), frame)
@@ -127,13 +143,11 @@ class Runs:
         record = {'id': secrets.token_hex(6), 'name': name, 'startedAt': text_of(started), 'endedAt': text_of(ended),
                   'state': state, 'text': text, 'steps': steps, 'picture': False}
         with self._lock:
+            record['picture'] = self._keep(record['id'], frame)
+            self.list = [record, *self.list][:KEPT]  # 只在这里加。存不下来也留着，下次一起存
             try:
-                self.folder.mkdir(parents=True, exist_ok=True)
-                record['picture'] = self._keep(record['id'], frame)
-                self.list = [record, *self.list][:KEPT]
                 self._save()
             except OSError as error:
-                self.list = [record, *self.list][:KEPT]
                 log.warning('运行记录没有存下来：%s', type(error).__name__)
 
     def _keep(self, name, frame):
@@ -142,6 +156,7 @@ class Runs:
         if frame is None:
             return False
         try:
+            self.folder.mkdir(parents=True, exist_ok=True)
             (self.folder / f'{name}.jpg').write_bytes(picture.jpeg(frame))
             return True
         except Exception as error:
@@ -150,6 +165,7 @@ class Runs:
 
     def _save(self):
         temporary, known = self.folder / 'runs.tmp', {one['id'] for one in self.list}
+        self.folder.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps({'runs': self.list}, ensure_ascii=False), encoding='utf-8')
         temporary.replace(self.folder / 'runs.json')
         for path in self.folder.glob('*.jpg'):

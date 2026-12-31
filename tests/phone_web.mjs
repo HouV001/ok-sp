@@ -19,7 +19,7 @@ put('fetch', (path, { headers }) => new Promise((done, fail) => {
   one.lose = () => { waiting.delete(one); fail(new Error('断线')); };
   asked.push(one); waiting.add(one);
 }));
-const [store, link, pictures] = await Promise.all(['core/store.js', 'pc/link.js', 'parts/pictures.js'].map(name => import(src + name)));
+const [store, link, pictures, { runs }] = await Promise.all(['core/store.js', 'pc/link.js', 'parts/pictures.js', 'pages/runs.js'].map(name => import(src + name)));
 
 const settle = () => new Promise(done => real(done, 20));
 const pairedWith = () => link.current()?.key, pairInAnotherTab = key => kept.set('oksp-paired', JSON.stringify({ key, name: '电脑' }));
@@ -119,4 +119,20 @@ test('浏览器能看不能存时，配对在关掉这一页以前有效', async
     await leaving;
     assert.equal(pairedWith(), undefined);
   } finally { put('localStorage', saved); }
+});
+test('记录里的画面因断线没取到，连上以后会再取', async () => {
+  await online('p');
+  const last = { id: 'r', name: '一键日常', startedAt: TIME, endedAt: TIME, state: 'done', text: '做完了。', steps: [], picture: true };
+  const page = () => JSON.stringify(runs.draw({ ...view('x'), last }, 'r')), now = Date.now;
+  const asks = async () => { const one = await next('/v1/picture p'); assert.match(one.path, /run=r$/); return one; };
+  page(); (await next('/v1/runs p')).reply({ ok: true, runs: [last] }); await settle();
+  try {
+    page(); (await asks()).lose(); await settle();
+    assert.match(page(), /电脑没有回答/); assert.equal(asked.length, 0); // 不会一直问。
+    Date.now = () => now() + 5000; store.state.status = 'offline';
+    page(); assert.equal(asked.length, 0); // 还没连上，问了也没用。
+    store.state.status = 'online';
+    page(); (await asks()).reply(image('SHOT')); await settle(); assert.match(page(), /SHOT/);
+    Date.now = () => now() + 60000; page(); assert.equal(asked.length, 0); // 取到了就不再取。
+  } finally { Date.now = now; }
 });

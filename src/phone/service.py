@@ -23,6 +23,7 @@ SLOW_LAUNCH = 25  # 打开游戏超过这么多秒，多半在等人登录或更
 LAUNCH_TITLE = '白银之城启动'
 ACTIONS = 'run', 'cancel', 'stop', 'pause', 'resume'
 STOP_WAIT = 3  # 点停止时正好在启动，最多等这么多秒，把刚放进队列的也停掉
+SEE_OUT = 2  # 助手退出时，最多等这么多秒，把刚停下的那一次记完。OK 自己最多等 3 秒
 LOCKED = '电脑锁屏或者断开了远程桌面'
 
 
@@ -37,6 +38,7 @@ class PhoneService:
         self._find, self._allowed, self._port = find, allowed, port
         self.server, self.status, self._places, self._failed, self._tries = None, '', None, [], 0
         self._thread, self._starting, self._wake = None, threading.Lock(), threading.Event()
+        self._recorded = threading.Event()  # 关的时候，刚停下的那一次已经记完
         self.feed = StateFeed(lambda: build(self))
 
     # ---- 总开关 ----
@@ -56,6 +58,12 @@ class PhoneService:
                 self._thread = threading.Thread(target=self._run, name='PhoneService', daemon=True)
                 self._thread.start()
 
+    def see_out(self):
+        """助手要退出了。后台线程不会让它等，所以在这里等一下，时间有限。"""
+        if self._thread is not None and not self._goes_on():
+            self._wake.set()
+            self._recorded.wait(SEE_OUT)
+
     def _goes_on(self):
         return self.on and not self.exit_event.is_set()
 
@@ -69,6 +77,7 @@ class PhoneService:
 
     def _work(self):
         from ok.core.events import communicate
+        self._recorded.clear()
         self.runs = Runs()  # 关着的时候跑过的不算
         signals = ((communicate.starting_emulator, self._on_starting), (communicate.notification, self._on_notification))
         for signal, act in signals:
@@ -86,6 +95,13 @@ class PhoneService:
                     log.error('手机远程跟踪运行时出错：%s', type(error).__name__)
                 self._wake.wait(TICK)
         finally:
+            if self.server is not None:
+                self.server.stop()  # 先不让人连，再等通知
+            try:
+                self.runs.finish(self.exit_event.is_set())
+            except Exception as error:
+                log.error('手机远程关闭时没有记完：%s', type(error).__name__)
+            self._recorded.set()
             for signal, act in signals:
                 signal.disconnect(act)
             self._close()

@@ -7,7 +7,7 @@ import { picture, runs as askRuns } from '../pc/link.js';
 
 const AGAIN_MS = 4000;
 let kept = null, newest = null, asking = false, notBefore = 0, turn = 0; // The list, and which run was the last one when it was asked for.
-const pictures = new Map(); // id of a run -> where it stopped, or why that is not to be seen.
+const pictures = new Map(); // id of a run -> found: where it stopped, or why that is not to be seen. again: when to ask once more.
 
 async function look(last) {
   if (asking || state.status !== 'online' || newest === last || Date.now() < notBefore) return;
@@ -22,12 +22,18 @@ onRender(({ snapshot }) => { if (!snapshot) { turn++; kept = newest = null; pict
 
 function shot(run) {
   if (!run.picture) return null;
-  if (!pictures.has(run.id)) {
-    pictures.set(run.id, '');
+  const had = pictures.get(run.id);
+  if (!had || state.status === 'online' && had.again <= Date.now()) {
+    pictures.set(run.id, { found: had?.found ?? '', again: Infinity });
     const mine = turn;
-    void picture(run.id).then(reply => { if (mine !== turn || !reply) return; pictures.set(run.id, reply.ok ? reply.image : reply.error ?? '画面没能取到。'); render(); });
+    void picture(run.id).then(reply => {
+      if (mine !== turn || !reply) return;
+      pictures.set(run.id, { found: reply.ok ? reply.image : reply.error ?? '画面没能取到。', again: reply.ok ? Infinity : Date.now() + AGAIN_MS });
+      if (!reply.ok) setTimeout(render, AGAIN_MS + 100);
+      render();
+    });
   }
-  const found = pictures.get(run.id);
+  const { found } = pictures.get(run.id);
   return h('section', { key: 'picture' }, title('停下时的画面'), isPicture(found) ? screen(found) : screen(null, null, found || '正在取画面…'));
 }
 

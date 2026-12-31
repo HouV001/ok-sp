@@ -236,7 +236,7 @@ class PageTests(unittest.TestCase):
             run = subprocess.run([shutil.which('node'), str(Path(__file__).with_name('phone_web.mjs')), folder],
                                  capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('pass 8', run.stdout)
+        self.assertIn('pass 9', run.stdout)
 
 
 if __name__ == '__main__':

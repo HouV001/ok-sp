@@ -201,6 +201,56 @@ class RunsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.runs.picture(wrong)
 
+    def test_what_ended_just_before_it_closes_is_kept(self):
+        self.enterContext(patch('src.phone.runs.SETTLES', .4))
+        self.enterContext(patch('src.phone.picture.jpeg', lambda frame: frame))
+        self.executor._last_frame = b'hotel'
+        self.start(self.hotel, 10)
+        self.stop(self.hotel)
+        told = threading.Timer(.1, self.runs.told, ('Stopped', '希尔伯特旅馆'))  # 关的时候通知还没到
+        told.start()
+        self.addCleanup(told.join)
+        self.runs.finish(False)
+        self.assertEqual(self.said(), [('希尔伯特旅馆', 'stopped', '停下了。')])
+        again = Runs(self.folder)
+        self.assertEqual(again.list, self.runs.list)
+        self.assertEqual(again.picture(again.list[0]['id']), b'hotel')
+
+    def test_the_run_that_closes_the_helper_is_kept(self):
+        """「一键日常完成后关闭游戏和助手」：退出的时候任务正在收尾，紧接着 OK 就清空任务表。"""
+        self.enterContext(patch('src.phone.runs.SETTLES', 1))
+        self.start(self.hotel, 10)
+        self.hotel.info = {'结论': HEADLINE}
+
+        def last_steps():
+            self.stop(self.hotel)
+            self.executor.onetime_tasks = []
+        ends = threading.Timer(.1, last_steps)
+        ends.start()
+        self.addCleanup(ends.join)
+        self.runs.finish(True)
+        self.assertEqual([one['text'] for one in Runs(self.folder).list], [HEADLINE])
+
+    def test_closing_does_not_wait_for_what_goes_on(self):
+        self.enterContext(patch('src.phone.runs.SETTLES', 60))
+        self.start(self.hotel, 10)
+        self.runs.finish(False)  # 只是关掉开关，任务照常跑
+        self.assertFalse(self.said())
+
+    def test_a_run_that_could_not_be_saved_is_there_once(self):
+        def full(*_more, **_named):
+            raise OSError('磁盘满了')
+        for step in ('mkdir', 'write_text', 'replace', 'unlink'):
+            folder = self.folder / step
+            self.runs = Runs(folder)
+            self.runs._add('before', 1, 2, 'done', '', [], None)
+            (folder / 'old.jpg').write_bytes(b'x')  # 多出来的画面，存的时候会删
+            with patch.object(Path, step, full), patch('src.phone.picture.jpeg', lambda _frame: b'x'), self.assertLogs('ok', 'WARNING'):
+                self.runs._add('lost', 3, 4, 'done', '', [], object())
+            self.assertEqual([name for name, *_ in self.said()], ['lost', 'before'], step)
+            self.runs._add('after', 5, 6, 'done', '', [], None)  # 能存了，上一次的也一起存下来
+            self.assertEqual([one['name'] for one in Runs(folder).list], ['after', 'lost', 'before'], step)
+
     def test_a_picture_that_could_not_be_covered_is_not_kept(self):
         def broken(_frame):
             raise ValueError('没能遮住 UID')
@@ -272,8 +322,10 @@ class SwitchTests(unittest.TestCase):
             def __init__(self, *_more):
                 opened.append(self)
 
-            def close(self):
+            def stop(self):
                 closing.set()
+
+            def close(self):
                 time.sleep(.2)
 
         def wait(what):
@@ -296,6 +348,47 @@ class SwitchTests(unittest.TestCase):
         phone.set_on(False)
         wait(lambda: phone._thread is None)
         self.assertIsNone(phone.server)
+
+    def test_a_run_that_just_ended_is_written_down_before_it_closes(self):
+        """关掉开关和退出助手都一样：先不让人连，等通知到齐，记完才算关好。"""
+        from src.phone import service
+        steps, task = [], type('HotelTask', (), {})()
+
+        class Server:
+            failed, stop, close = [], lambda _self: steps.append('stop'), lambda _self: steps.append('close')
+
+            def __init__(self, *_more):
+                steps.append('open')
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        executor, over = NS(onetime_tasks=[task], current_task=task), threading.Event()
+        for name, value in (('executor', executor), ('app', NS(start_controller=NS(is_task_pending=lambda _task: False)))):
+            self.enterContext(patch(f'ok.og.{name}', value, create=True))
+        self.enterContext(patch.object(service, 'PhoneServer', Server))
+        self.enterContext(patch.object(service, 'Runs', lambda: Runs(folder)))
+        self.enterContext(patch.object(service.PhoneService, '_tick', lambda self: self.runs.tick()))
+        self.enterContext(patch('src.phone.runs.SETTLES', .5))
+        phone = service.PhoneService(over, {service.ON: False}, lambda: [])
+        phone.see_out()  # 没打开过，不用等
+        for count, close in enumerate((lambda: phone.set_on(False), over.set), 1):
+            vars(task).update(job('希尔伯特旅馆')[1], start_time=count, running=True, enabled=True)
+            executor.current_task = task
+            steps.clear()
+            phone.set_on(True)
+            end = time.monotonic() + 5
+            while not (phone.runs and phone.runs._seen is not None and steps) and time.monotonic() < end:
+                time.sleep(.01)
+            vars(task).update(running=False, enabled=False)
+            executor.current_task = None
+            close()
+            said = threading.Timer(.2, phone._on_notification, ('等不到画面', '希尔伯特旅馆', True))
+            said.start()
+            phone.see_out()
+            said.join()
+            self.assertEqual([one['text'] for one in Runs(folder).list], ['等不到画面'] * count)
+            while phone._thread is not None and time.monotonic() < end:
+                time.sleep(.01)
+            self.assertEqual(steps, ['open', 'stop', 'close'])
+            phone.runs = None
 
 
 @unittest.skipUnless(HAS_OK and importlib.util.find_spec('uvicorn'), '需要 OK 和助手自带的网络库')

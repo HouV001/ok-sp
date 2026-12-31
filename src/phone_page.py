@@ -7,9 +7,11 @@ def start():
     """主窗口显示后调用一次。没打开总开关时，不开线程、不监听端口。"""
     global _service
     if _service is None:
+        import atexit
         from ok import og
         from src.phone.service import PhoneService
         _service = PhoneService(og.exit_event)
+        atexit.register(_service.see_out)
         _service.apply()
     return _service
 

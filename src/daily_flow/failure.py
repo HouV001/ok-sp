@@ -148,7 +148,8 @@ PENDING_KINDS = (Kind.SUBMITTED, Kind.UNCLEAR)
 QUIET_KINDS = (Kind.VERIFIED, Kind.FINISHED)
 NO_RECORD_ACTION = '没有留下待核验记录，重复领取不受保护；先在游戏内核对空闲行程和道具，确认前不要再启动'
 NO_RECORD_DAILY = '没有留下待核验记录，重复领取不受保护；先在游戏内核对奖励和消耗，确认前不要再启动'
-PENDING_ACTION = '先在游戏内核对，再到主界面左侧「待核验记录」处理这一笔，核对前不要重复领取'
+PENDING_ACTION = '想核对就进游戏看一眼到没到账，记录在「待核验记录」里。不用手动归档，下次运行照常做'
+GLOBAL_PENDING_ACTION = '先在游戏内核对，再到主界面左侧「待核验记录」处理这一笔，核对前不要重复领取'
 _ACTIONS = {
     Kind.FOCUS: '把游戏窗口切回前台并移开遮挡，看清停留的画面后再决定是否继续',
     Kind.TAKEOVER: '看清停留的画面，需要继续时再手动启动',
@@ -1132,16 +1133,16 @@ def coffee_result(outcome, info=None, *, hard_stop=None, kept=False, start=()) -
         first = first_cause(origin, stop)
         reason = '领奖已点击，未核验到账画面' if sent else '领奖过程中断，无法确认是否已点击'
         return Failure('咖啡工坊', '结算领奖', Kind.SUBMITTED if sent else Kind.UNCLEAR, reason,
-                       '' if kept else NO_RECORD_ACTION,
+                       GLOBAL_PENDING_ACTION if kept else NO_RECORD_ACTION,
                        first='' if sent or first is None else f'{first.kind.value}：{first.reason}',
                        retries=first.retries if first else '', record=COFFEE_RECORD if kept else None, pending=True)
     block = classify_block(str(outcome))
     if block.kind or any(isinstance(error, PendingOperationError) for error in chain[:1]):
         if block.file_name and block.file_name in start:  # 启动时就在，本轮因此没有开始
-            return Failure('咖啡工坊', step, Kind.NOT_SUBMITTED, '已有操作尚未核验，没有继续操作', PENDING_ACTION,
+            return Failure('咖啡工坊', step, Kind.NOT_SUBMITTED, '已有操作尚未核验，没有继续操作', GLOBAL_PENDING_ACTION,
                            record=block.file_name, pending=True)
         return Failure('咖啡工坊', step, Kind.UNCLEAR, '运行中发现待核验记录异常，无法确认相关操作是否已发出',
-                       PENDING_ACTION if block.file_name else NO_RECORD_ACTION, record=block.file_name, pending=True)
+                       GLOBAL_PENDING_ACTION if block.file_name else NO_RECORD_ACTION, record=block.file_name, pending=True)
     return _coffee(stop or error_cause(outcome), step, False)
 
 
@@ -1150,7 +1151,7 @@ def _coffee(found, step, kept):
         step = f'「{found.step}」' if found.kind is Kind.TIMEOUT else f'「{found.step}」之后'
     if kept:
         return Failure('咖啡工坊', '结算领奖', Kind.UNCLEAR, '本轮保留了待核验记录，无法确认是否已点击',
-                       first=f'{found.kind.value}：{found.reason}', retries=found.retries, record=COFFEE_RECORD,
+                       GLOBAL_PENDING_ACTION, first=f'{found.kind.value}：{found.reason}', retries=found.retries, record=COFFEE_RECORD,
                        pending=True)
     action = COFFEE_NEXT if found.reason == '到达结算页，未领奖' else found.action
     return Failure('咖啡工坊', '本轮结束' if found.kind in QUIET_KINDS else step, found.kind, found.reason,

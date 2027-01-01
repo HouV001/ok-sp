@@ -34,7 +34,7 @@ from src.daily_flow.modules import (
     hotel_support,
 )
 from src.daily_flow.modules.hotel_progress import HotelProgress, HotelRound
-from src.daily_flow.modules.hotel_sight import EVENT, START, DoorEyes
+from src.daily_flow.modules.hotel_sight import EVENT, START, DoorEyes, checkout_in_corner
 from src.daily_flow.modules.hotel_wait import (
     DoorWait, HAND_SECONDS, HANDS_OFF, LOAD_SECONDS, MAX_PASSES, NEXT_DOOR, PAUSE_SECONDS, PauseWait,
     TAKEN_OVER,
@@ -193,14 +193,20 @@ def run_hotel(task, native, lease, journal, receipt=None):
         forget_candidates()
         door_wait.button = None
 
-    def card_key(key):
+    def tap_key(key):
         try:
             native.activity_keys((key,), .06, guard)
         except WindowTemporarilyBlocked as error:
             if getattr(error, 'pressed_keys', ()) != (key,):
                 raise
-            # 按住期间失焦。保留原有待确认卡位，下一步只能用恢复后的画面判断。
+            # 按住期间失焦仍算发过。保留待确认卡位或退房记录，下一步只能用恢复后的画面判断。
             resume_window(error)
+
+    def interact(name):
+        if name == '退房离店':
+            tap_key('f')
+        else:
+            native.activity_keys(('f',), .06, guard)
 
     def window_guard():
         alive()
@@ -684,7 +690,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
             task.info_set('旅馆寻路', text)
         end = walk_to(native, see, guard, kind, walker=walker, note=note, seconds=seconds)
         if end.action == ARRIVED:
-            native.activity_keys(('f',), .06, guard)
+            interact(kind)
         missed = end.reason.removesuffix('，已停下') + (f'，最后在做：{doing}' if doing and end.reason.startswith('走了') else '')
         run.door_walked |= not inside  # 走动时退进了下一间
         return end.action == ARRIVED
@@ -1054,17 +1060,18 @@ def run_hotel(task, native, lease, journal, receipt=None):
     corner = None
     turns = 0
 
-    def read_corner(frame, raw, tier, last):
+    def read_corner(frame, raw, tier, last, *, checkout=False):
         """只在这间房里停着等左上角时转。中间换过画面就重新计时，玩家动过就让开。"""
         nonlocal turns
         if (not run.room or run.door_walked or loading or run.pending_card or reason or cards
                 or '退房离店' in run.sent or turns >= len(CORNER_TURNS)
-                or raw is not None and (raw != run.room or authorized or tier)):
+                or raw is not None and (raw != run.room or not checkout and (authorized or tier))):
             return
         if (fight_icon.visible(frame) or not authorized and detector.step(frame, task, hit)['page'] == 'combat'
                 or hotel_entry.page_open(frame, task) or hotel_shop.is_open(frame, task)):
             return
         if not (raw or hotel_door.room_level(frame, task)
+                or checkout and hotel_special.checkout_prompt(frame, task)
                 or hotel_door.room_prompt(frame, task, progress=run.room, allow_reward_line=True)):
             return
         tick = player_input.last_input_tick()
@@ -1086,8 +1093,13 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 if player_input.last_input_tick() != tick:
                     turns = len(CORNER_TURNS)
                     return
-                task.info_set('旅馆寻路', '左上角读不清，转一点视角再看')
-                camera_turn.turn(native, turn_rate.TURN.units(CORNER_TURNS[turns]), check_turn)
+                task.info_set('旅馆寻路', '转一点视角，重新核对退房离店' if checkout else '左上角读不清，转一点视角再看')
+                # 左转让压着进度的退房名字向画面中间移动。转前的候选不参与下一次确认。
+                angle = CORNER_TURNS[turns]
+                if checkout:
+                    angle = -angle
+                    forget_candidates()
+                camera_turn.turn(native, turn_rate.TURN.units(angle), check_turn)
                 tick = player_input.last_input_tick()
                 check_turn()
             turns += 1
@@ -1447,8 +1459,13 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 previous = None
                 sleep(decision.delay)
                 continue
-            if not action:
-                corner = read_corner(frame, raw, tier, last_corner)
+            # 末房打完后，退房标记可能同时挡住房号和结算任务。只借此调整视角，不推定胜利或结算。
+            seeking_exit = (authorized and run.room and run.room[0] == run.room[1] and not run.provisional
+                            and not run.door_walked and not run.pending_card and not claim_pending()
+                            and '退房离店' not in run.sent and (run.room, '退房离店') not in approaches
+                            and ('旅馆战斗' in run.sent or reward_done or run.room in receipt.won and not claim_on))
+            if not action or (seeking_exit and action[1] == 'checkout_walk' and checkout_in_corner(frame)):
+                corner = read_corner(frame, raw, tier, last_corner, checkout=seeking_exit)
                 previous = None
                 misses += 1
                 if misses == 3:
@@ -1570,6 +1587,9 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 task.sleep(.12)
                 continue
             if not stable:
+                if seeking_exit and (checkout_move or label == '退房离店'):
+                    # 只闪现了一帧，不能执行，也不能反复清空等左上角恢复的计时。
+                    corner = last_corner
                 saw_shop = action == NEXT_DOOR and shop_visible(frame)
                 if saw_shop is None:
                     previous = None
@@ -1735,9 +1755,8 @@ def run_hotel(task, native, lease, journal, receipt=None):
             elif checkout_move:
                 if not reach('退房离店', lambda frame: hotel_special.checkout_action(frame, task) == ('退房离店', 'f')):
                     return stop(f'没有走到退房离店旁（{missed}），已停在末房。')
-                if wait_for(lambda frame: (hotel_special.summary_exit(frame, task, run.room)
-                                           or hotel_special.blank_overlay_action(frame, task)), 6.):
-                    sent('退房离店')
+                # 和原地退房一样，发出 F 就只等结算或首次通关展示；不能因切页慢再走一趟、再按 F。
+                sent('退房离店')
                 changed = step_time()
                 continue
             elif target == 'start':
@@ -1776,7 +1795,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
                     return stop(f'没有走到随机事件旁（{missed}），已停在本局。')
                 continue
             elif target == 'f':
-                native.activity_keys(('f',), .06, guard)
+                interact(label)
                 if label == '进入希尔伯特旅馆':
                     card_teleporting = card_left_todo = False
                     wagon_entering = True
@@ -1919,10 +1938,10 @@ def run_hotel(task, native, lease, journal, receipt=None):
                         # 目标已连续复核三帧。用槽位快捷键，避免移鼠触发金边动画。
                         centers = hotel_special.SOUVENIR_CENTERS if label == '选择纪念品' else hotel_cards.CARD_CENTERS
                         slot = centers.index(target) + 1
-                        card_key(str(slot))
+                        tap_key(str(slot))
                     elif card_action and label.startswith('确认'):
                         # 第三帧已核实 F 确认、空费用栏和上次选中的卡位。避免悬停改变金底。
-                        card_key('f')
+                        tap_key('f')
                     else:
                         native.click_client('hotel_'+label, click_point, before_click)
                 except _ChangedBeforeClick:

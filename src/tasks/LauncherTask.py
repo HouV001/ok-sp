@@ -64,6 +64,11 @@ class LauncherTask(BaseSPTask):
         return bool(callable(check_cancelled) and check_cancelled())
 
     def run(self):
+        from ok import og
+        from src.config import child_selected
+        # 子会话已由 OK 的 start_device 连接，不能再次启动宿主游戏。
+        if child_selected(getattr(og, 'device_manager', None)):
+            return
         controller = self._app.start_controller
         try:
             if not _start_game_device(controller, task=self):

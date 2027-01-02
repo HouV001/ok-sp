@@ -65,19 +65,32 @@ class Canvas(QWidget):
         p.drawText(21,hgt-18,text)
         p.end()
 
+    def _visible_bounds(self):
+        # 反投影一次，给最大的选中标记、描边和抗锯齿留出 12 个逻辑像素。
+        x, y = self.owner.center
+        dx = (self.width() / 2 + 12) / self.owner.zoom
+        dy = (self.height() / 2 + 12) / self.owner.zoom
+        return x - dx, x + dx, y - dy, y + dy
+
     def paint_points(self, p):
         m = self.owner
+        left, right, top, bottom = self._visible_bounds()
+        p.setBrush(QColor('#67b9ff'))
+        p.setPen(QPen(QColor('#10243e'), 2))
         for key,point in m.ports:
+            if not (left <= point[0] <= right and top <= point[1] <= bottom):
+                continue
             at = self.xy(point)
             size = 9 if key==m.selected else 6
-            p.setBrush(QColor('#67b9ff'))
-            p.setPen(QPen(QColor('#10243e'),2))
             p.drawPolygon(QPolygonF([at+QPointF(a*size,b*size) for a,b in [(0,-1),(1,0),(0,1),(-1,0)]]))
+        p.setPen(QPen(QColor('#4d3514'), 1.6))
+        nearby, distant = QColor('#ffce60'), QColor('#bda575')
         for point in m.points:
+            if not (left <= point[0] <= right and top <= point[1] <= bottom):
+                continue
             at = self.xy(point)
             near = dist(point,m.focus)*m.unit <= m.reach
-            p.setPen(QPen(QColor('#4d3514'),1.6))
-            p.setBrush(QColor('#ffce60' if near else '#bda575'))
+            p.setBrush(nearby if near else distant)
             r = 5 if near else 3
             p.drawEllipse(at,r,r)
 
@@ -423,12 +436,18 @@ class ClueCanvas(Canvas):
 
     def paint_points(self, painter):
         m = self.owner
+        left, right, top, bottom = self._visible_bounds()
+        completed, pending, highlight = QColor('#89a0a7'), QColor('#ffd164'), QColor('#63ecd3')
+        regular_pen = QPen(QColor('#062833'), 1)
+        selected_pen = QPen(QColor('#062833'), 2)
         for point in m.matches:
+            if not (left <= point.uv[0] <= right and top <= point.uv[1] <= bottom):
+                continue
             pos = self.xy(point.uv)
             selected = m.current == point
-            color = '#89a0a7' if point.key in m.catalog.completed else '#ffd164'
-            painter.setBrush(QColor('#63ecd3' if selected else color))
-            painter.setPen(QPen(QColor('#062833'), 2 if selected else 1))
+            color = completed if point.key in m.catalog.completed else pending
+            painter.setBrush(highlight if selected else color)
+            painter.setPen(selected_pen if selected else regular_pen)
             radius = 8 if selected else 4
             painter.drawEllipse(pos, radius, radius)
 
@@ -451,7 +470,7 @@ class ClueCanvas(Canvas):
 class ClueMap(QDialog):
     """浏览窗口只使用采集地图的图像及现有定位，不创建取帧线程。"""
     def __init__(self, owner, catalog):
-        from src.daily_flow.modules.atlas_clues import NEARBY
+        from src.daily_flow.modules.atlas_clues import NEARBY, WITH_CONDITION
         super().__init__(owner)
         self.setWindowTitle('OK-SP · 机关与宝箱')
         self.setAttribute(Qt.WA_DeleteOnClose)
@@ -474,7 +493,8 @@ class ClueMap(QDialog):
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜编号、区域、机关、楼层或四位线索')
         self.kind = QComboBox()
-        self.kind.addItems(['全部类型', '有四位线索', *sorted({p.name for p in catalog.items.values()})])
+        self.kind.addItems(['全部类型', '有四位线索', WITH_CONDITION,
+                            *sorted({p.name for p in catalog.items.values()})])
         self.unfinished = QCheckBox('隐藏已完成')
         self.nearest = QPushButton('按距我远近排序')
         top.addWidget(self.search, 1)
@@ -522,9 +542,16 @@ class ClueMap(QDialog):
         self.refresh()
 
     def refresh(self, *_args, prefer=None):
+        from src.daily_flow.modules.atlas_clues import WITH_CONDITION
+
         kind = self.kind.currentText() if self.kind.currentIndex() else ''
         self.matches = self.catalog.search(self.search.text(), kind, self.unfinished.isChecked(), self.owner.pose)
-        self.count.setText(f'{len(self.matches)} 个地面点位  ·  区域名为参考译名')
+        if kind == WITH_CONDITION:
+            covered, total = self.catalog.matched_boxes, self.catalog.box_count
+            self.count.setText(f'匹配 {len(self.matches)} 个  ·  全图条件资料覆盖 {covered}/{total} 箱'
+                               if covered else '暂无可核对的宝箱条件资料')
+        else:
+            self.count.setText(f'{len(self.matches)} 个地面点位  ·  区域名为参考译名')
         self.results.clear()
         index = 0
         for i, p in enumerate(self.matches):
@@ -553,7 +580,10 @@ class ClueMap(QDialog):
                 text += '\n四位线索  ' + (p.code + '（请现场确认）' if p.code else '未确定')
             self.description.setText(text)
             for near in self.catalog.related(p):
-                self.links.addItem(f'{near.name}  ·  {near.key}  ·  {near.access}', near.key)
+                detail = near.access
+                if p.world_z is not None and near.world_z is not None:
+                    detail += f' · 高差 {near.world_z-p.world_z:+g}'
+                self.links.addItem(f'{near.name}  ·  {near.key}  ·  {detail}', near.key)
         else:
             self.focus = (-10000, -10000)
             self.description.setText('没有匹配点位')

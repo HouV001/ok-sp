@@ -26,7 +26,7 @@ HOST_ONLY = {'estate_live.py', 'estate_input.py', 'windows.py'}
 NAMED = {'src/daily_flow/estate_runner.py': {'driver': 'estate_input'}}
 # (文件, 方法): 为什么子会话驱动可以没有，或参数可以不同。补上以后要从这里删掉。
 EXEMPT = {
-    ('src/daily_flow/modules/exploration/step_walk.py', 'is_background'): 'walk_segment 入口先拒绝子会话，只允许宿主后台',
+    ('src/daily_flow/modules/exploration/step_walk.py', 'is_background'): 'walk_segment 入口先拒绝子会话，只允许宿主窗口',
     ('src/daily_flow/modules/exploration/step_walk.py', '_post'): '入口已拒绝子会话，持键前及期间检查宿主消息绑定不变',
     ('src/daily_flow/modules/street_hunt.py', 'view_turn'): '自动刷狼人和自动采集不支持子会话，任务一开始就拒绝',
     # #687 材料采集只支持前台；GatherTask.run、下列入口均明确拒绝子会话，
@@ -37,6 +37,8 @@ EXEMPT = {
     ('src/daily_flow/modules/harvest_run.py', '_check_binding'): 'Run 构造即拒绝子会话；等手动传送时只读绑定',
     ('src/daily_flow/modules/harvest_run.py', 'open_harvest_map'): 'Run 构造即拒绝子会话',
     ('src/daily_flow/modules/harvest_walk.py', 'run_route_action'): 'Walker.go 先拒绝子会话',
+    ('src/daily_flow/modules/exploration/explore_run.py', '_post'): '先拒绝子会话，在移动及开箱阶段锁定原消息绑定',
+    ('src/daily_flow/modules/exploration/explore_run.py', 'is_background'): '先拒绝子会话，巡宝仅允许宿主窗口',
     ('src/daily_flow/modules/material_walk.py', 'run_route_action'): 'walk 先拒绝子会话',
     ('src/daily_flow/page_run.py', '_check_binding'): '只在等窗口恢复时用；子会话失焦直接停止，不会等',
     ('src/daily_flow/modules/combat.py', '_wait_keys_clear'):
@@ -569,7 +571,7 @@ class SharedFlowTests(ChildCase):
         agent, case = self.weekly()
         self.assertIn('按 F2 后未确认', case._run().note)
         self.assertEqual(agent.keys(), [('key_down', 'f2'), ('key_up', 'f2')])
-        self.assertEqual(agent.landed.count('click'), 1)
+        self.assertEqual(agent.landed.count('click'), 0)
 
     def test_weekly_review_stops_when_the_player_holds_f2(self):
         agent, case = self.weekly(lambda agent: agent.state['down'].append(F2))

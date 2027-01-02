@@ -2,28 +2,43 @@
 
 启动、停止、读写设置都用框架原来的函数，这里只管样子和操作。框架自带的列表和详情仍在，只是藏起来。
 """
+from collections.abc import Callable
+from copy import deepcopy
 from itertools import groupby
+from typing import NamedTuple
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import QLinearGradient, QPainter, QPixmap, QRegion
-from PySide6.QtWidgets import QApplication, QFrame, QScrollArea, QTextBrowser, QWidget
+from PySide6.QtWidgets import QAbstractButton, QApplication, QFrame, QScrollArea, QTextBrowser, QWidget
 
 from ok import og
-from ok.ui.qt.kit import theme
+from ok.ui.qt.kit import Label, theme
 from ok.ui.qt.tasks import tasks_page as base
 from src import task_registry as registry
 from src.daily_flow import daily_order, roam_topup
-from src.look import glass
-from src.look.controls import tile as tile_mark, LEFT, Chips, Field, Menu, Pill, Roll, Segments, Toggle, blend, font, ramp, short as elide, wide
-from src.look.desk_meta import FIGHT as FIGHT_NAMES, SYMBOL, after_items, setting_keys, common, daily_items, groups, short, shown
+from src.look import glass, weekly
+from src.look.controls import LEFT, Field, Menu, Pill, Roll, Segments, Toggle, font, ramp, solid, symbol, tone, wide
+from src.look.desk_meta import (
+    SYMBOL,
+    active_rules,
+    regular,
+    short,
+    shown,
+    spec,
+    task_advanced_keys,
+    task_advanced_label,
+    task_advanced_sections,
+)
+from src.look.desk_meta import after_items as after_items, common as common, daily_items as daily_items, setting_keys as setting_keys
+from src.look.board import Tile as Tile
 from src.look.melt import FOLD, seen
-from src.look.motion import CLOSE, OUT, PAGE, POP, WINDOW, Spring, clock, cut, mix
+from src.look.motion import CLOSE, LIGHT, OUT, PAGE, POP, WINDOW, Spring, clock, cut, mix
 from src.look.popups import Help, Twin
 from src.look.tasklist import TaskList
 from src.task_settings import ADVANCED, assist_hint, resume_label
 
-from src.look.board import LIST, GAP, Tile, Panel, Sliding, Board, More, summary, snapped, picture
-from src.look.today import Today, Line, PlanRow, ClearButton
+from src.look.board import LIST, GAP, Panel, Sliding, Board, More, summary, snapped, picture
+from src.look.today import Today, Line, PlanRow, ClearButton, SupplyBar
 from src.look.shelf import PAGES, SAY, Veil, deep
 
 
@@ -34,18 +49,24 @@ def deal(owner, parent, keys, kind):
 
 def deal_rows(owner, parent, keys, kind):
     """小窗和任务卡片共用。保留原来的控件和焦点，收起一半又点开就让同一行往回走。"""
+    keys = weekly.grouped(keys, owner.task.config)
     old = {f.key: f for f in owner.fields}
     live = seen(parent)
     fields = []
     for key in keys:
         field = old.pop(key, None)
         if field is None:
-            field = Field(owner.task, key, kind, SYMBOL.get(short(key), 'gear'), parent=parent)
+            if key == weekly.PANEL:
+                field = weekly.Allocation(owner.task, kind, parent)
+            else:
+                field = Field(owner.task, key, kind, SYMBOL.get(short(key), 'gear'), parent=parent)
             field.changed.connect(owner.edited)
             field.reveal = Spring(0, FOLD, .002)
             if kind == 'card':
                 field.lit.heard.append(owner.update)
             yield
+        elif key in (weekly.PANEL, '刷取次数'):  # 旅馆切换模式时，原值 0 的显示文字也要随之更新。
+            field.refresh()
         fields.append(field)
     for i, field in enumerate(owner.fields):
         if field.key in old:
@@ -87,31 +108,6 @@ def place_fields(fields, x, y, wide, gap):
     return y
 
 
-class AdvancedRow(Field):
-    """常驻任务最后一张卡：同一件事只做一次。运行和设置都用执行器里的同一个实例。"""
-
-    def __init__(self, body, task):
-        super().__init__(task, task.entry_title, symbol='play', text=task.entry_text, parent=body)
-        self.go.clicked.connect(lambda: body.desk.play(task))
-        self.settings.clicked.connect(lambda: body.desk.page.select_task(task))
-        self.refresh()
-
-    def _make(self):
-        buttons = QWidget()
-        self.go = Pill('soft', '运行', 'play', buttons)
-        self.settings = Pill('soft', symbol='gear', parent=buttons)
-        self.settings.setToolTip(self.name + '的设置')
-        self.settings.setAccessibleName(self.settings.toolTip())
-        self.settings.move(self.go.width() + 4, 0)
-        buttons.setFixedSize(self.settings.x() + self.settings.width(), max(self.go.height(), self.settings.height()))
-        return buttons
-
-    def refresh(self):
-        active = base.task_active(self.task)
-        self.go.set('停止' if active else '继续' if self.task.enabled and self.task.paused else '运行',
-                    'stop' if active else 'play')
-
-
 def limit_weekly_counts(owner, key):
     """新任务页里两个周本次数是原生 Stepper：一项改大后，自动把另一项压到合计不超过 3。"""
     from src.daily_flow import consumption_plan as cp
@@ -119,7 +115,12 @@ def limit_weekly_counts(owner, key):
     if key not in keys:
         return
     other = next((k for k in keys if k != key), None)
-    field = next((f for f in getattr(owner, 'fields', ()) if getattr(f, 'key', None) == other), None)
+    fields = getattr(owner, 'fields', ())
+    panel = next((f for f in fields if isinstance(f, weekly.Allocation)), None)
+    if panel is not None:
+        panel.refresh_plan()
+        fields = panel.fields
+    field = next((f for f in fields if getattr(f, 'key', None) == other), None)
     control = getattr(field, 'control', None)
     if other is None or not hasattr(control, 'turn'):
         return
@@ -157,8 +158,20 @@ class Sheet(QWidget):
         self.rows = QWidget(self)
         self.rows.hide()
         self.keys = tile.settings() if isinstance(owner, Today) else tile.keys
-        self.all = None
-        if not isinstance(owner, Today) and not getattr(tile, 'flat', False) and (tile.task is not owner.task
+        self.all = self.once = self.plan_toggle = None
+        if isinstance(owner, Today):
+            self.once = Pill('go', '单次运行', 'play', self.rows)
+            self.rows.removeEventFilter(self.once)  # 小窗已有投影，按钮的外阴影会被行边缘截断
+            self.once.clicked.connect(lambda: self.desk.run_one(tile))
+            self.once.setEnabled(not desk.locked())
+            picked = owner.picked(tile)
+            self.plan_toggle = Pill('soft', '移出' if picked else '加入', 'minus' if picked else 'plus', self.rows)
+            self.plan_toggle.clicked.connect(self.toggle_plan)
+            self.sync_plan_toggle()
+            if task_advanced_keys(self.task, tile.key):
+                self.all = More(self.rows, '更多设置')
+                self.all.clicked.connect(self.whole)
+        elif not getattr(tile, 'flat', False) and (tile.task is not owner.task
                 or extended.has_full_settings(self.task, tile)
                 or len(shown(self.task, tile.every)) > len(shown(self.task, tile.keys))):
             self.all = More(self.rows)
@@ -174,14 +187,13 @@ class Sheet(QWidget):
         self.raise_()
 
     def build(self):
-        from src import daily_extended_ui as extended
         from src.daily_flow import consumption_plan as cp
         if self.plan is not None:
             self.plan.hide()
             self.plan.setParent(None)
             self.plan.deleteLater()
             self.plan = None
-        keys = self.wanted()
+        keys = weekly.grouped(self.wanted(), self.task.config)
         self.ask = self.ask or self.tile.question(self)     # 换行时留着它，滑块才不会跳
         if type(self.task).__name__ == 'DailyUnifiedTask' and cp.EDIT_TRAIN_PLAN_KEY in keys:
             # 内嵌清单编辑器：不进 deal 的 Field 列表，由 arrange 按自身高度排在原生字段后面。
@@ -203,7 +215,7 @@ class Sheet(QWidget):
     def whole(self):
         """「全部设置」：日常的卡片就地展开；别处没有这块清单，进那一项自己的设置页。"""
         if isinstance(self.owner, Today):
-            return self.desk.unfold(self.tile)
+            return self.desk.unfold(self.tile, open_advanced=True)
         self.desk.close_sheet(True)
         self.desk.page.select_task(self.tile.task)
 
@@ -223,15 +235,48 @@ class Sheet(QWidget):
             self.all.setGeometry(0, y, self.WIDE - 16, 38)
             self.all.show()
             y += 38
+        if self.once:
+            if y:
+                y += 6
+            total = self.WIDE - 28
+            if self.plan_toggle:
+                toggle_w = min(total // 2, max(84, self.plan_toggle.sizeHint().width() + 8))
+                self.plan_toggle.setGeometry(6, y, toggle_w, 36)
+                self.plan_toggle.show()
+                self.once.setGeometry(6 + toggle_w + 8, y, total - toggle_w - 8, 36)
+            else:
+                self.once.setGeometry(6, y, total, 36)
+            y += self.once.height()
         self.rows.setFixedSize(self.WIDE - 16, y + 12)
         self.high = self.head + y + (8 if self.all else 12)
         self.follow()
+
+    def sync_plan_toggle(self):
+        if not self.plan_toggle:
+            return
+        picked = self.owner.picked(self.tile)
+        self.plan_toggle.set('移出' if picked else '加入', 'minus' if picked else 'plus')
+        tip = '移出当前方案' if picked else '加入当前方案'
+        self.plan_toggle.setAccessibleName(tip)
+        self.plan_toggle.setToolTip(tip)
+        self.plan_toggle.setEnabled(not self.desk.locked())
+
+    def toggle_plan(self):
+        if self.desk.locked():
+            return
+        owner, tile = self.owner, self.tile
+        self.desk.close_sheet(True)
+        owner.toggle(tile)
 
     def edited(self, key):
         limit_weekly_counts(self, key)
         from src.daily_flow import consumption_plan as cp
         self.tile.edited(key)
-        keys = self.wanted()
+        if key in cp.WEEK_COUNT_KEYS.values():
+            for field in self.fields:
+                if isinstance(field, weekly.Allocation):
+                    field.refresh_plan()
+        keys = weekly.grouped(self.wanted(), self.task.config)
         listed = cp.EDIT_TRAIN_PLAN_KEY in keys
         if ([f.key for f in self.fields if f.reveal.to] != [k for k in keys if k != cp.EDIT_TRAIN_PLAN_KEY]
                 or listed != (self.plan is not None)):
@@ -253,8 +298,9 @@ class Sheet(QWidget):
             return
         self.on = on
         if self.rows.isVisible() or not self.images:
-            rows = sorted(filter(None, [self.ask, *self.fields, self.plan, self.all]), key=lambda f: f.y())
-            self.images = [picture(f) for f in rows]
+            rows = sorted(filter(None, [self.ask, *self.fields, self.plan, self.all, self.plan_toggle, self.once]),
+                          key=lambda f: (f.y(), f.x()))
+            self.images = [(f.pos(), picture(f)) for f in rows]
         self.rows.hide()
         self.shoot()
         self.grow.aim(float(on), WINDOW if on else CLOSE)
@@ -287,6 +333,7 @@ class Sheet(QWidget):
 
     def close_now(self):
         self.ready, self.tile.hide = False, 0.
+        self.grow.stop()
         self.owner.update()
         QApplication.instance().removeEventFilter(self)
         if self.desk.sheet is self:
@@ -367,13 +414,11 @@ class Sheet(QWidget):
                 return
             p.setClipPath(glass.shape(rect, 25))
             y = rect.y() + self.head
-            for i, image in enumerate(self.images):
-                high = image.height() / d
+            for i, (pos, image) in enumerate(self.images):
                 seen = cut((x - .26 - i * .05) * 2.4)
                 if seen > 0:
                     p.setOpacity(seen)
-                    p.drawPixmap(QPointF(rect.x() + 8, y - (1 - cut(x)) * (12 + 7 * i)), image)
-                y += high
+                    p.drawPixmap(QPointF(rect.x() + 8, y - (1 - cut(x)) * (12 + 7 * i)) + pos, image)
 
     def mousePressEvent(self, event):
         pos = event.position() + QPointF(self.pos())
@@ -407,9 +452,6 @@ def inside(widget, kind):
             return True
         widget = widget.parentWidget()
     return False
-
-
-FIGHT = 74      # 「战斗时」那一行多高，和别的设置一样
 
 
 class Cards(QScrollArea):
@@ -455,6 +497,72 @@ class Cards(QScrollArea):
         return min(max(width - cls.LEFT - 14, 280), cls.MOST)
 
 
+class AdvancedToggle(QAbstractButton):
+    """任务页底部默认收起的「高级设置」折叠栏。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.count, self.is_open, self.rules = 0, False, []
+        self.lit = Spring(0, LIGHT, heard=[self.update])
+        self.over = Spring(0, LIGHT, heard=[self.update])
+        self.turn = Spring(0, POP, heard=[self.update])
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName('高级设置')
+        self.setMinimumHeight(48)
+
+    def set_summary(self, keys):
+        self.count = len(keys)
+        self.rules = active_rules(self.parent().task.config, keys)
+        self.setAccessibleDescription(' · '.join(rule.text for rule in self.rules) or f'共 {self.count} 项')
+        self.update()
+
+    def summary_parts(self, room: float) -> list[tuple[str, bool]]:
+        """先缩短两条规则，再只留最重要的一条。"""
+        if self.rules and not self.is_open:
+            for texts in ([r.text for r in self.rules], [r.compact for r in self.rules], [self.rules[0].compact]):
+                if wide(' · '.join(texts), 12.5) <= room:
+                    return [(text, rule.spending) for text, rule in zip(texts, self.rules)]
+        return [(f'共 {self.count} 项', False)]
+
+    def set_open(self, on):
+        self.is_open = bool(on)
+        target = float(self.is_open)
+        self.turn.aim(target) if seen(self) else self.turn.jump(target)
+        self.update()
+
+    def enterEvent(self, event):
+        self.over.aim(1)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.over.aim(0)
+        super().leaveEvent(event)
+
+    def paintEvent(self, _):
+        dpr, mid = self.devicePixelRatioF(), self.height() / 2
+        with QPainter(self) as p:
+            p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+            box = QRectF(18, mid - 15, 30, 30)
+            solid(p, box, 9, tone('tile'))
+            symbol(p, 'gear', tone('text_secondary'), 15, box.center().x(), mid, dpr)
+            p.setFont(font(14.5, 600))
+            p.setPen(tone('text'))
+            p.drawText(QRectF(60, 0, max(60, self.width() - 160), self.height()), LEFT, '高级设置')
+            p.setFont(font(12.5))
+            right = self.width() - 44
+            parts = self.summary_parts(right - 132)
+            if len(parts) == 2:
+                parts.insert(1, (' · ', False))
+            for text, spending in reversed(parts):
+                width = wide(text, 12.5)
+                right -= width
+                p.setPen(tone('warning' if spending else 'text_secondary'))
+                p.drawText(QRectF(right, 0, width + 2, self.height()), LEFT, text)
+            symbol(p, 'down', tone('text_secondary'), 13, self.width() - 28, mid, dpr,
+                   turn=180 * cut(self.turn.x))
+
+
 class CardsBody(Panel):
     def __init__(self, desk, task, keys, more, area):
         super().__init__(desk, task, None)
@@ -462,49 +570,116 @@ class CardsBody(Panel):
         self.config_type = task.config_type
         self.plan, self.plain_keys = None, []
         self.tiles, self.title = [], 0
-        self.fight = self.energy_key = None
-        once = registry.advanced_task(task) if more else None
-        self.action = AdvancedRow(self, once) if once else None
-        # 原来收在「更多设置」里的几组：战斗开关合成一行，其余接在常用的后面
-        extra = [k for _, _, own, _ in more for k in own]
-        chips = {k: FIGHT_NAMES[short(k)] for k in extra if short(k) in FIGHT_NAMES and type(task.config.get(k)) is bool}
-        self.rest = [k for k in extra if k not in chips]
-        if chips:
-            self.fighting(chips, '勾上的由助手来按，没勾的交给游戏。')
+        self.energy_key = None
+        self.advanced_open = False
+        self.advanced_toggle = None
+        self.advanced_groups = []
+        self.advanced_fields = []
+        self.card_key = desk.came.key if isinstance(getattr(desk, 'came', None), Today.make) else None
         if isinstance(getattr(desk, 'came', None), Today.make):
             from src.daily_flow import consumption_plan as cp
-            if desk.came.key in (cp.AUTO, '自动重案回顾'):
-                self.energy_key = self.keys[0]
-                # 两样共用日常里的战斗开关，所以两页都放，看得到什么就按什么来
-                from src.daily_flow.modules import combat
-                self.fighting({combat.LOCK_ONCE: '开场锁敌', '大招 Q': '大招 Q', '技能 E': '技能 E'},
-                              '平时交给游戏，勾上才由助手来按。')
+            if desk.came.key == cp.AUTO:
+                self.energy_key = cp.TRAIN_MODE_KEY
         self.build()
 
-    def fighting(self, keys, text):
-        self.combat_keys, self.fight_text = keys, text
-        chosen = [v for k, v in keys.items() if self.task.config.get(k) is True]
-        self.fight = Chips(keys.values(), chosen, self, 36, True)
-        self.fight.setAccessibleName('战斗时')
-        self.fight.changed.connect(self.combat_changed)
+    def _ordinary_visible_keys(self):
+        from src import daily_extended_ui as extended
+        return set(extended.sheet_field_keys(self.task, shown(self.task, self.keys)))
 
-    def place_fight(self, x, y, wide):
-        """放不下就把开关挪到字的下面，再不够自己换行。"""
-        size = self.fight.sizeHint()
-        low = wide - size.width() - 18 < 330
-        if low:
-            size.setWidth(min(size.width(), round(wide - 72 - 18)))
-            size.setHeight(self.fight.heightForWidth(size.width()))
-        self.fight.setFixedSize(size)
-        self.fight_top, self.fight_high = y, FIGHT + (size.height() + 12 if low else 0)
-        self.fight.move(round(x + 72 if low else x + wide - size.width() - 18),
-                        round(y + FIGHT - 4 if low else y + (FIGHT - size.height()) / 2))
-        return y + self.fight_high + 10
+    def _live_advanced_sections(self):
+        taken = self._ordinary_visible_keys()
+        return [(title, visible)
+                for title, keys in task_advanced_sections(self.task, self.card_key)
+                if (visible := [key for key in shown(self.task, keys) if key not in taken])]
 
-    def combat_changed(self, chosen):
-        for k, label in self.combat_keys.items():
-            self.task.config[k] = label in chosen
+    def _clear_advanced_groups(self):
+        for heading, fields in self.advanced_groups:
+            if heading is not None:
+                heading.hide()
+                heading.deleteLater()
+            for field in fields:
+                field.hide()
+                field.deleteLater()
+        self.advanced_groups = []
+        self.advanced_fields = []
+
+    def _sync_advanced_toggle(self):
+        sections = self._live_advanced_sections()
+        keys = [key for _, group in sections for key in group]
+        if not keys:
+            self._clear_advanced_groups()
+            self.advanced_open = False
+            if self.advanced_toggle is not None:
+                self.advanced_toggle.hide()
+                self.advanced_toggle.deleteLater()
+                self.advanced_toggle = None
+            return sections
+        if self.advanced_toggle is None:
+            self.advanced_toggle = AdvancedToggle(self)
+            self.advanced_toggle.over.heard.append(self.update)
+            self.advanced_toggle.clicked.connect(lambda: self.toggle_advanced())
+            self.advanced_toggle.show()
+        self.advanced_toggle.set_summary(keys)
+        self.advanced_toggle.set_open(self.advanced_open)
+        return sections
+
+    def _build_advanced_groups(self, sections=None):
+        self._clear_advanced_groups()
+        if sections is None:
+            sections = self._live_advanced_sections()
+        if not self.advanced_open or not sections:
+            return
+        multi = len(sections) > 1
+        for title, keys in sections:
+            heading = None
+            if multi:
+                heading = Label(title, 'section', self)
+                heading.setFont(font(13.5, 600))
+                heading.setContentsMargins(6, 4, 0, 0)
+                heading.show()
+            fields = []
+            for key in keys:
+                field = Field(self.task, key, 'card', SYMBOL.get(short(key), 'gear'),
+                              name=task_advanced_label(key), parent=self)
+                field.changed.connect(self.advanced_edited)
+                field.lit.heard.append(self.update)
+                field.show()
+                fields.append(field)
+                self.advanced_fields.append(field)
+            self.advanced_groups.append((heading, fields))
+
+    def toggle_advanced(self, on=None):
+        target = (not self.advanced_open) if on is None else bool(on)
+        if target == self.advanced_open and (not target or self.advanced_fields):
+            return
+        self.advanced_open = target
+        sections = self._sync_advanced_toggle()
+        if self.advanced_open:
+            self._build_advanced_groups(sections)
+        else:
+            self._clear_advanced_groups()
+        self.arrange()
+        self.update()
+
+    def advanced_edited(self, key):
+        sections = self._sync_advanced_toggle()
+        flat = [k for _, keys in sections for k in keys]
+        if self.advanced_open and [f.key for f in self.advanced_fields] != flat:
+            self._build_advanced_groups(sections)
+        self.arrange()
         self.desk.edited(self)
+        self.update()
+
+    def refresh_advanced(self):
+        sections = self._sync_advanced_toggle()
+        flat = [k for _, keys in sections for k in keys]
+        if self.advanced_open:
+            if [f.key for f in self.advanced_fields] != flat:
+                self._build_advanced_groups(sections)
+            else:
+                for field in self.advanced_fields:
+                    field.refresh()
+        self.arrange()
         self.update()
 
     def build(self):
@@ -530,21 +705,39 @@ class CardsBody(Panel):
         if self.energy_key and self.fields:
             field = self.fields[0]
             field.name = '花多少精力'
+            field.text = '可以指定上限，也可以用完现有精力。'
             field.control.setAccessibleName(field.name)
-            if self.energy_key == cp.TRAIN_MODE_KEY and not self.task.config.get(cp.ALLOW):
+            names = {cp.MODE_NONE: '暂不消耗', cp.MODE_COUNT: '指定精力上限', cp.MODE_ALL: '用完全部精力',
+                     cp.MODE_LEGACY: '单副本预算'}
+            effective = cp.effective_training_mode(self.task.config)
+            index = field.choices.index(effective) if effective in field.choices else field.control.index
+            field.control.set_options([names[mode] for mode in field.choices], index)
+            if not self.task.config.get(cp.ALLOW) and effective != cp.MODE_LEGACY:
                 field.control.set_index(-1)
+        sections = self._sync_advanced_toggle()
+        if self.advanced_open:
+            self._build_advanced_groups(sections)
         self.arrange()
 
     def edited(self, key):
         from src.daily_flow import consumption_plan as cp, plain
         if key == cp.TRAIN_MODE_KEY and self.task.config[key] in (cp.MODE_ALL, cp.MODE_COUNT):
             plain.answer(self.task, cp.AUTO, 'all' if self.task.config[key] == cp.MODE_ALL else 'own')
-        if self.energy_key == cp.WEEK_MODE_KEY and key in cp.WEEK_COUNT_KEYS.values():
-            plain.answer(self.task, '自动重案回顾', None)
+        elif key == cp.TRAIN_MODE_KEY and self.task.config[key] == cp.MODE_NONE:
+            self.task.config[cp.ALLOW] = False
         limit_weekly_counts(self, key)
+        came = getattr(self.desk, 'came', None)
+        if came is not None:
+            came.edited(key)
+        if key in cp.WEEK_COUNT_KEYS.values():
+            for field in self.fields:
+                if isinstance(field, weekly.Allocation):
+                    field.refresh_plan()
         from src import daily_extended_ui as extended
-        if [f.key for f in self.fields if f.reveal.to] != extended.sheet_field_keys(self.task, shown(self.task, self.keys)):
+        if [f.key for f in self.fields if f.reveal.to] != weekly.grouped(extended.sheet_field_keys(self.task, shown(self.task, self.keys)), self.task.config):
             self.build()
+        elif self.advanced_toggle is not None:
+            self._sync_advanced_toggle()
         if self.energy_key:
             for field in self.fields:
                 if field.key == cp.ALLOW:
@@ -564,8 +757,6 @@ class CardsBody(Panel):
         for field in self.fields:
             if short(field.key) in ('领取倍率', '体力药上限', '本轮精力预算', '预留精力'):
                 field.set_dim(allow is False)
-        if self.fight:
-            self.fight.set_chosen([v for k, v in self.combat_keys.items() if config.get(k) is True])
 
     def arrange(self):
         x, wide = Cards.LEFT, Cards.room(self.area.width())     # 滚动条出没时宽度不变
@@ -581,23 +772,28 @@ class CardsBody(Panel):
             y = place_fields(after, x, y, wide, 10)
             self.fields = [*before, *after]
         else:
-            last = next((i for i, f in enumerate(self.fields) if f.key in self.rest), len(self.fields))
-            before, after = self.fields[:last], self.fields[last:]
-            y = place_fields(before, x, Cards.TOP, wide, 10)
-            if self.fight:
-                y = self.place_fight(x, y, wide)
-            y = place_fields(after, x, y, wide, 10)
-            self.fields = [*before, *after]
-        if self.action:
-            self.action.setGeometry(x, y, wide, self.action.minimumHeight())
-            self.action.show()
-            y += self.action.height() + 10
+            y = place_fields(self.fields, x, Cards.TOP, wide, 10)
+        if self.advanced_toggle is not None:
+            if y > Cards.TOP:
+                y += 4
+            self.advanced_toggle.setGeometry(x, y, wide, 48)
+            self.advanced_toggle.show()
+            y += 48 + 10
+            if self.advanced_open:
+                for heading, fields in self.advanced_groups:
+                    if heading is not None:
+                        heading.setGeometry(x, y, wide, 24)
+                        heading.show()
+                        y += 28
+                    for field in fields:
+                        high = max(field.minimumHeight(), field.preferred_height(wide))
+                        field.setGeometry(x, y, wide, high)
+                        field.show()
+                        y += high + 10
         self.title, reset = y + 10, self.desk.reset
         if reset.parent() is self:
             reset.move(int(x + wide - reset.width()), y + 4)
             y += 36
-        if self.fight and self.plan is not None and self.plan_after is not None:
-            y = self.place_fight(x, y, wide)
         self.setMinimumHeight(int(y + 24))
         self.dims()
         self.update()
@@ -627,24 +823,20 @@ class CardsBody(Panel):
                         p.setBrush(Qt.NoBrush)
                         p.drawRoundedRect(box.adjusted(1, 1, -1, -1), 24, 24)
                 p.restore()
-        if self.action:
-            glass.plate(p, QRectF(self.action.geometry()), 'card', d)
+        if self.advanced_toggle is not None and self.advanced_toggle.isVisible():
+            box = QRectF(self.advanced_toggle.geometry())
+            if clip is None or clip.intersects(box):
+                glass.plate(p, box, 'card', d, lit=.35 * cut(self.advanced_toggle.over.x))
+        for field in self.advanced_fields:
+            box = QRectF(field.geometry())
+            if field.isVisible() and box.height() > 1 and (clip is None or clip.intersects(box)):
+                glass.plate(p, box, 'card', d, lit=.8 * cut(field.lit.x))
 
     def paintEvent(self, event):
         d = self.devicePixelRatioF()
         with QPainter(self) as p:
             p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
             p.setClipRect(event.rect())
-            if self.fight:
-                x, y, lit = Cards.LEFT, self.fight_top, any(self.task.config.get(k) is True for k in self.combat_keys)
-                glass.plate(p, QRectF(x, y, self.wide, self.fight_high), 'card', d, lit=.8 * lit)
-                tile_mark(p, QRectF(x + 16, y + (FIGHT - 42) / 2, 42, 42), 15, 'sword', 21, float(lit), d)
-                p.setPen(theme.color('text'))
-                p.setFont(font(14.5, 600))
-                p.drawText(QRectF(x + 72, y + FIGHT / 2 - 21, 260, 22), LEFT, '战斗时')
-                p.setPen(theme.color('text_secondary'))
-                p.setFont(font(12.5))
-                p.drawText(QRectF(x + 72, y + FIGHT / 2 + 1, 320, 18), LEFT, self.fight_text)
             self.scene(p, d)
             self.desk.soften(p, self)
 
@@ -706,14 +898,20 @@ class Stage(QWidget):
     def lift(self):
         self.raise_()
         if self.y():        # 只换内容区时，方案那一排压在它的上沿：盖住了会先剩几个空框，过渡完才突然冒出来
-            for name in ('plan_row', 'clear_button'):
+            for name in ('plan_row', 'clear_button', 'supply'):
                 if widget := getattr(self.desk, name, None):
                     widget.raise_()
 
-    def leave(self, top, view=None, before=None):
-        """切任务时先在旧内容上淡入底色，首帧不用拍照。"""
+    def leave(self, top, view=None, before=None, *, cards=False):
+        """卡片之间切换直接保留旧页，打开设置表单时在原内容上逐渐淡入底色。"""
         self.stop()
-        self.base(top)
+        if cards and isinstance(view, Board):
+            # 卡片之间切换会在本次事件里铺好新底。旧页只取一次，也不用重画旧标题和阴影。
+            self.setGeometry(self.desk.right.rect().adjusted(0, top, 0, 0))
+            before = picture(view, self.geometry().translated(-view.pos()))
+            view = None
+        else:
+            self.base(top)
         self.old, self.before, self.before_y = view, before, top
         if view:
             if view.focusWidget():
@@ -733,33 +931,50 @@ class Stage(QWidget):
         self.setAttribute(Qt.WA_OpaquePaintEvent)
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
 
-    def take(self, view):
+    def take(self, view, first=0):
         """只拍内容。按行滑入时，行间露出的渐变底色和页签阴影不跟着动。"""
         image = QPixmap(self.ground.size())
         image.setDevicePixelRatio(self.ground.devicePixelRatio())
         image.fill(Qt.transparent)
         area = view.geometry()
-        tall = max(4, int(100_000 / max(1, area.width()) / image.devicePixelRatio() ** 2) // 4 * 4)
-        for y in range(area.y(), area.bottom() + 1, tall):
+        # 卡片页每分一段都要重新遍历卡片。沿用整页切换的分段大小，设置表单仍按小段画。
+        pixels = 600_000 if isinstance(view, Board) else 100_000
+        tall = max(4, int(pixels / max(1, area.width()) / image.devicePixelRatio() ** 2) // 4 * 4)
+        y = area.y()
+        while y <= area.bottom():
             if self.isHidden() or view is self.old and self.out.x < .02:
                 return
-            part = QRect(area.x(), y, area.width(), min(tall, area.bottom() + 1 - y))
+            height = max(tall, (first - y + 3) // 4 * 4)
+            part = QRect(area.x(), y, area.width(), min(height, area.bottom() + 1 - y))
             view.render(image, part.topLeft() - self.pos(), QRegion(part.translated(-view.pos())), QWidget.DrawChildren)
-            yield
+            y += height
+            yield image
         return image
 
     def enter(self, view, way):
         self.lift()
         self.job = self.fill(view, way)
+        if isinstance(view, Board):
+            next(self.job, None)
         clock.work(self.job)
 
     def fill(self, view, way):
         # 滚动条要等排版完成才会出现，出现后卡片会变窄。
         QApplication.sendPostedEvents(view, QEvent.MetaCall)
-        self.after = yield from self.take(view)
+        bands = self.desk.bands()
+        cards = isinstance(view, Board) and bool(bands)
+        if cards:
+            # 第一行先画完、先露出来，下面几行趁首行动画进行时再画。
+            remaining = self.take(view, self.y() + round(bands[0].bottom()))
+            self.after = next(remaining, None)
+            if self.after is None:
+                return
+            self.out.x = min(self.out.x, .35)
+        else:
+            self.after = yield from self.take(view)
         springs, movers = [], []
-        for i, band in enumerate(self.desk.bands()):
-            spring = Spring(0, PAGE, .004)
+        for i, band in enumerate(bands):
+            spring = Spring(.4 if cards and not i else 0, PAGE, .004)
             springs.append(spring)
             movers.append(self.desk.slide(self.after, band, spring, way * (16 + 4 * i)))
         self.start(movers, springs)
@@ -768,6 +983,9 @@ class Stage(QWidget):
                 clock.after(i * .024, lambda s=spring: s in self.springs and s.aim(1))
             else:
                 spring.aim(1)
+        if cards:
+            yield
+            yield from remaining
 
     def follow(self):
         if not any(s in clock.moving for s in self.springs):
@@ -818,6 +1036,12 @@ class Stage(QWidget):
                 p.restore()
 
 
+class SingleRun(NamedTuple):
+    tile: Tile
+    picked: frozenset[str]
+    restore: Callable | None
+
+
 class Desk(QWidget):
     """整个任务页。"""
 
@@ -846,6 +1070,7 @@ class Desk(QWidget):
         self.tip = Roll(self.right.update, shift=9, eps=.004)
         self.plans, self.loading_plan, self.temporary = None, False, None
         self.plan_row, self.clear_button = PlanRow(self), ClearButton(self)
+        self.supply = None
         self.line = Line(head)      # 一键日常标题下面那一句
         self.tabs = Segments(['全部', '已选', '本次进度'], 0, 42, parent=self.right)
         self.tabs.picked.connect(self.tab)
@@ -861,6 +1086,13 @@ class Desk(QWidget):
         self.resume_preview.clicked.connect(self.open_resume_preview)
         self.hold = Pill('round', symbol='pause', parent=self.right)
         self.go = Pill('go', '运行', 'play', self.right)
+        self.once = Pill('go', '单次运行', 'play', self.right)
+        self.once.hide()
+        self.once.clicked.connect(lambda: self.run_one(self.came))
+        self.plan_toggle = Pill('glass', '加入', 'plus', self.right)
+        self.plan_toggle.width_.heard.append(self.arrange)
+        self.plan_toggle.hide()
+        self.plan_toggle.clicked.connect(self.toggle_came_plan)
         self.power = Toggle(parent=self.right)
         self.undo = Pill('soft', '撤销', parent=self.right)
         self.reset = Pill('soft', '恢复默认', 'reset', self.right)
@@ -888,9 +1120,12 @@ class Desk(QWidget):
         self.dots.setToolTip('更多操作')
         self.dots.clicked.connect(self.open_menu)
         self.stage = Stage(self)
+        self.first_show = True
         self.said, self.undone, self.strip, self.busy, self.moved = 0, None, None, False, []
         self.timer = QTimer(self, interval=1000)
         self.timer.timeout.connect(self.refresh)
+        self.wait_single = QTimer(self, interval=200, singleShot=True)
+        self.wait_single.timeout.connect(self.refresh)
         self.setMinimumSize(0, 0)
         theme.changed.connect(self.repaint_all)
         QTimer.singleShot(1500, self, self.ask_time)
@@ -909,7 +1144,7 @@ class Desk(QWidget):
             self.power.move(w - 14 - self.power.width(), 24)
             x = w - 24 - self.power.width()
         end = (self.back, self.dots) if self.came else (self.dots, self.back)
-        for widget in (self.go, self.hold, self.schedule, *end):
+        for widget in (self.go, self.once, self.plan_toggle, self.hold, self.schedule, *end):
             if not widget.isHidden():
                 x -= widget.width()
                 widget.move(int(x), 14 + (44 - widget.height()) // 2)
@@ -922,7 +1157,10 @@ class Desk(QWidget):
         if self.shelf:
             self.shelf.setGeometry(GAP - self.shelf.LEFT, 88, w - GAP + self.shelf.LEFT, self.height() - 88)
         if self.board:
-            y = 149 - Board.TOP     # 和「路线」第一排一样高，切过去不跳
+            y = 149 - Board.TOP
+            self.supply.setVisible(not self.board.isHidden())
+            self.supply.place(GAP, y, max(1, w - GAP - 14))
+            y += self.supply.height()
             self.board.setGeometry(GAP - Board.LEFT, y, w - GAP + Board.LEFT, self.height() - y)
         for view in (self.cards, self.info):
             if view:
@@ -973,7 +1211,8 @@ class Desk(QWidget):
 
     def casting(self):
         """影子会落到清单上边的：标题那排玻璃按钮、方案那排和「清空」。"""
-        return [one for one in (self.plan_row, self.clear_button, self.back, self.schedule, self.hold, self.go, self.dots)
+        return [one for one in (self.plan_row, self.clear_button, self.back, self.schedule, self.hold,
+                                self.plan_toggle, self.go, self.once, self.dots)
                 if not one.isHidden()]
 
     def thrown(self):
@@ -1072,42 +1311,46 @@ class Desk(QWidget):
             stage.before_y = top
         elif stage.isHidden():
             old = self.info if self.info and not self.info.isHidden() else self.cards or self.board or self.shelf
-            stage.leave(88, old)
-        old = stage.old
+            stage.leave(88, old, cards=True)
         self.put_away(None)
         self.task, self.trigger, self.daily = None, False, False
         self.title.put({'辅助': '边玩边帮忙'}.get(name, name), animate=animate, start=.6)
         self.sub.put(SAY[name], animate=animate, start=.6)
-        for widget in (self.go, self.hold, self.power, self.schedule, self.dots, self.back):
+        for widget in (self.go, self.hold, self.power, self.schedule, self.dots, self.back, self.plan_toggle):
             widget.hide()
-        self.dots.setVisible(name == '路线')
+        self.dots.setVisible(name in ('路线', '辅助'))
         self.shelf = PAGES[name](self, name, self.right)
         self.arrange()
 
         def enter():
-            if old:
-                stage.before = yield from stage.take(old)
+            if stage.old:
+                stage.before = yield from stage.take(stage.old)
                 stage.clear_old()
+            self.job = None
             self.shelf.show()
             if not stage.isHidden():
                 stage.base(88)
                 stage.enter(self.shelf, way)
-        if animate:
-            clock.work(enter())
+        if animate and stage.old:
+            self.job = enter()
+            clock.work(self.job)
+        elif animate:
+            next(enter(), None)
         else:
             self.shelf.show()
         self.right.update()
 
     def open_menu(self):
         """「…」：不常用的几样，从按钮里长出来。"""
-        if self.shelf and self.shelf.name == '路线':
+        if self.shelf and hasattr(self.shelf, 'more'):
             return self.shelf.more()
+        target = self.came.task if self.came else self.task
         rows = [('使用说明', self.explain)] if getattr(self.task, 'instructions', None) else []
         if self.daily and self.came is None and not base.task_active(self.task):
-            rows += [('恢复预览', self.open_resume_preview), ('时间上限和报告', self.open_limits)]
+            rows += [('恢复预览', self.open_resume_preview)]
             if getattr(og.my_app, 'last', None):
                 rows += [('详细结果', og.my_app.show_last)]
-        if self.task and self.task.default_config:
+        if target and target.default_config:
             rows += [('恢复默认', self.restore)]
         self.menu = Menu(self.dots, [name for name, _ in rows], -1, lambda i: rows[i][1]())
         self.menu.popup()
@@ -1123,6 +1366,10 @@ class Desk(QWidget):
         """只留最近三页。进度、展开的子页和带定时器的控件不留。"""
         self.plan_row.hide()
         self.clear_button.hide()
+        if self.supply:
+            self.supply.hide()
+            self.supply.deleteLater()
+            self.supply = None
         self.close_sheet(True)
         self.cancel_build()
         self.reset.setParent(self.kept)
@@ -1149,11 +1396,12 @@ class Desk(QWidget):
         self.board = self.cards = self.info = self.came = None
         self.said += 1
         self.undone = None
-        for button in (self.tabs, self.back, self.undo):
+        for button in (self.tabs, self.back, self.once, self.plan_toggle, self.undo):
             button.hide()
 
     def show_task(self, task, trigger):
-        if trigger and task is not None and not deep(task):     # 「辅助」那一行里就调完了，没有单独的一页
+        if (trigger and task is not None and not deep(task)
+                and not registry.advanced_task(task) and not task_advanced_keys(task)):     # 「辅助」那一行里就调完了，没有单独的一页
             return self.show_shelf('辅助')
         detail = self.page.detail
         detail.task, detail.is_trigger = task, trigger
@@ -1172,7 +1420,7 @@ class Desk(QWidget):
             stage.before_y = top
         elif stage.isHidden():
             old = self.info if self.info and not self.info.isHidden() else self.cards or self.board or self.shelf
-            stage.leave(88, None if stage.last else old, stage.last)
+            stage.leave(88, None if stage.last else old, stage.last, cards=task is self.daily_task)
         self.put_away(task)
         self.task, self.trigger = task, trigger
         if task is None:
@@ -1192,9 +1440,9 @@ class Desk(QWidget):
             self.back.show()
         self.refresh()
         cached = self.cache.get(task)
-        ready = cached and not stage.old
+        ready = (cached or self.daily) and not stage.old
         if ready and not self.daily:
-            ready = shown(task, cached.body.keys) == [f.key for f in cached.body.fields]
+            ready = weekly.grouped(shown(task, cached.body.keys), task.config) == [f.key for f in cached.body.fields]
         if animate and not ready:
             self.job = self.build()
             clock.work(self.job)
@@ -1226,6 +1474,7 @@ class Desk(QWidget):
                             self.plan_notice = str(error)
             if self.plans:
                 self.plan_row.sync()
+            self.supply = SupplyBar(self, task)
             self.board = view or Today(self, task, self.right)
             if view:
                 view.resume()
@@ -1235,15 +1484,18 @@ class Desk(QWidget):
                 self.making = view
                 for field in view.body.fields:
                     field.refresh()
+                view.body.toggle_advanced(False)
+                view.body.refresh_advanced()
                 view.body.words(still=True)
             else:
-                view = self.making = Cards(self, task, [], groups(task), self.right)
+                view = self.making = Cards(self, task, [], [], self.right)
                 view.verticalScrollBar().valueChanged.connect(self.stage.stop)
                 yield
             body = view.body
             body.resize(self.right.width() - GAP + Cards.LEFT, body.height())
-            body.keys = [*common(task), *body.rest]
-            yield from deal_rows(body, body, shown(task, body.keys), 'card')
+            from src import daily_extended_ui as extended
+            body.keys = regular(task)
+            yield from deal_rows(body, body, extended.sheet_field_keys(task, shown(task, body.keys)), 'card')
             self.making = None
             self.cards = view
             self.reset.setParent(body)
@@ -1259,6 +1511,8 @@ class Desk(QWidget):
         if self.info and not self.info.isHidden():
             return
         if self.cards:
+            if not self.cards.body.fields and self.cards.body.advanced_toggle is not None:
+                self.cards.body.toggle_advanced(True)
             self.cards.show()
             self.cards.body.arrange()
         if not stage.isHidden():
@@ -1404,10 +1658,15 @@ class Desk(QWidget):
             return self.name_plan()
         if name != plans.active or plans.cleared:
             return self.change_plan(plans.switch, name)
+        self.plan_menu(button)
+
+    def plan_menu(self, button):
+        if self.locked() or not button.name:
+            return
+        name, plans = button.name, self.plans
         rows = [('改名', lambda: self.name_plan(name))]
         if name != plans.base:
             rows.append(('删除', lambda: self.change_plan(plans.delete, name)))
-        rows.append(('分享到工坊', self.share_plan))
         self.menu = Menu(button, [label for label, _ in rows], -1, lambda i: rows[i][1]())
         self.menu.popup()
 
@@ -1428,37 +1687,12 @@ class Desk(QWidget):
         field.selectAll()
         field.setFocus()
 
-    def share_plan(self):
-        from src.daily_flow import daily_presets
-        from src.workshop_cloud import workshop_origin
-        from ok.ui.qt.kit import Dialog
-        from PySide6.QtWidgets import QFileDialog
-        from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
-        if self.locked():
-            return
-        try:
-            data = daily_presets.capture(self.task.config)
-            preview = daily_presets.preview(data)
-            url = workshop_origin()
-            dialog = Dialog(self, '分享到工坊', preview, ok_text='保存方案并打开工坊',
-                            cancel_text='取消', width=540, scroll_message=True)
-            if dialog.exec():
-                path, _ = QFileDialog.getSaveFileName(self, '保存日常方案', '日常方案.json', 'JSON (*.json)')
-                if path:
-                    from pathlib import Path
-                    daily_presets.write_json(Path(path), data)
-                    QDesktopServices.openUrl(QUrl(url))
-            dialog.deleteLater()
-        except (ValueError, OSError) as error:
-            self.hint(str(error))
-
     def told(self):
         from src.daily_flow import plain
         if not self.board.running:
             return []
-        if self.temporary and self.temporary[0] is not self.task:
-            return [(f'正在做 {base.display_name(self.temporary[0])}', 'now')]
+        if self.temporary:
+            return [(f'单次运行 · {self.temporary.tile.name}', 'now')]
         return plain.headline(self.task) or [('正在准备日常', '')]
 
     def headline(self):
@@ -1469,9 +1703,9 @@ class Desk(QWidget):
             if self.locked():
                 text = '任务正在运行或排队，结束后才能换方案或清空。' + registry.STOP_TIP
             elif self.plans and self.plans.cleared:
-                text = '点 ▶ 就只跑这一件；点卡片可以多选几件，再按「运行」'
+                text = '点 ▶ 只跑这一件，点卡片看设置，点左侧 ＋ 可多选后再按「运行」'
             else:
-                text = f'按编号的顺序做，按住可以拖动。{registry.STOP_TIP}'
+                text = f'点卡片看设置，点左侧图标增减；已选可按编号拖动排序。{registry.STOP_TIP}'
             self.sub.put(text)
 
     def hint(self, text=None, back=None):
@@ -1493,8 +1727,12 @@ class Desk(QWidget):
             self.headline()
 
     def take_back(self):
-        if self.undone and not self.locked():
-            self.undone()
+        if not self.undone:
+            return self.hint()
+        if self.locked():
+            return self.hint('任务运行中，无法撤销')
+        if self.undone() is False:
+            return
         self.hint()
 
     def open_schedule(self):
@@ -1511,44 +1749,72 @@ class Desk(QWidget):
             from src.daily_resume_dialog import show_resume_preview
             show_resume_preview(self)
 
-    def open_limits(self):
-        """跑多久算超时、存不存报告、共享预算：很少改，收在「…」里。"""
-        _, _, symbol, text, _, every = daily_items(self.task)[-1][1][0]
-        tile = Tile(self.board, 'limits', '时间上限和报告', symbol, text, (), every)
-        tile.w = 60
-        tile.x.jump(self.board.width() - 260)
-        tile.y.jump(-70)
+    def _card_reset_keys(self, tile):
+        """同任务子卡片只重置属于该卡的配置键（含子项与高级项），不影响整套日常。"""
+        from src.daily_flow import consumption_plan as cp
+        from src.daily_flow.modules import training_options
+        task = tile.task
+        seeds = list(tile.settings())
+        for _, group in task_advanced_sections(task, tile.key):
+            seeds.extend(group)
+        if tile.key == cp.AUTO:
+            seeds.extend((cp.TRAIN_MODE_KEY, cp.ALLOW, cp.GOAL, cp.RATE_KEY,
+                          cp.TRAIN_COUNT_PLAN_KEY, cp.TRAIN_ALL_PLAN_KEY, training_options.TARGET))
+        elif tile.key == daily_order.KEYS['weekly_review']:
+            seeds.append(cp.WEEK_MODE_KEY)
+        keys, seen_keys, queue = [], set(), list(seeds)
+        while queue:
+            key = queue.pop(0)
+            if key in seen_keys or key == ADVANCED:
+                continue
+            seen_keys.add(key)
+            if key in task.default_config:
+                keys.append(key)
+            subs = spec(task, key).get('sub_configs') or {}
+            for more in subs.values():
+                queue.extend([more] if isinstance(more, str) else (more or ()))
+        return keys
 
-        def change():
-            self.came = tile
-            self.plan_controls()
-            for widget in (self.board, self.undo, self.schedule):
-                widget.hide()
-            self.cards = Cards(self, self.task, list(every), [], self.right)
-            self.cards.show()
-            self.title.put(tile.name)
-            self.sub.put('改完直接生效')
-            self.back.set('一键日常', 'back', 'go')
-            self.back.show()
-            self.refresh()
-            self.cards.body.arrange()
-            return self.cards
-        self.close_sheet(True)
-        self.swap(change)
+    def _restore_locked(self, task):
+        if task is None or base.task_active(task) or self.locked():
+            return True
+        from src.daily_preset_dialog import busy
+        owner = self.daily_task or self.task
+        for target in (task, owner):
+            if target is None or not hasattr(target, 'executor'):
+                continue
+            if busy(target) or getattr(target.executor, 'onetime_task_queue', None):
+                return True
+        return False
 
     def restore(self):
-        task = self.task
-        if task is None or base.task_active(task):
+        tile = self.came
+        task = tile.task if tile else self.task
+        if self._restore_locked(task):
             return
-        before = dict(task.config)
-        task.config.reset_to_default()
+        if tile and task is self.task:
+            keys = self._card_reset_keys(tile)
+            before = {key: deepcopy(task.config.get(key)) for key in keys if key in task.config}
+            for key in keys:
+                task.config[key] = deepcopy(task.default_config[key])
+        else:
+            before = {key: deepcopy(value) for key, value in task.config.items()}
+            task.config.reset_to_default()
 
         def back():
+            if self._restore_locked(task):
+                self.hint('任务运行中，无法撤销')
+                return False
             for key, value in before.items():
                 if key != ADVANCED and task.config.get(key) != value:
-                    task.config[key] = value
+                    task.config[key] = deepcopy(value)
             self.reload()
+            if self.cards and tile:
+                self.edited(self.cards.body)
+            return True
         self.reload()
+        if self.cards and tile:
+            self.edited(self.cards.body)
         if self.board:
             self.hint('已恢复默认设置', back)
 
@@ -1560,6 +1826,7 @@ class Desk(QWidget):
                 tile.tick(self.board.picked(tile), (0., 0.))
             self.board.changed()
             self.board.place()
+            self.arrange()
         if self.cards:
             for field in self.cards.body.fields:
                 field.refresh()
@@ -1583,6 +1850,8 @@ class Desk(QWidget):
             return self.sheet.turn()
         self.close_sheet()
         self.sheet = Sheet(self, owner, tile, count)
+        if self.sheet.once:
+            self.prepare_once(self.sheet.once, tile)
 
     def close_sheet(self, now=False):
         for page in (self.board, self.shelf):
@@ -1597,13 +1866,24 @@ class Desk(QWidget):
     def edited(self, source):
         """小窗和整页改的是同一份设置，改完把另一处也刷新。"""
         self.stage.stop()
+        if getattr(self.task, 'weekly_only', False) is True:
+            self.sub.put(summary(self.task), animate=False)
         self.save_plan()
+        if self.board:
+            self.arrange()
+        elif not self.trigger and getattr(self.task, 'weekly_only', False) is not True:
+            self.sub.put(summary(self.task))
+        if self.sheet and self.sheet.once:
+            self.prepare_once(self.sheet.once, self.sheet.tile)
+        elif isinstance(self.came, Today.make):
+            self.prepare_once(self.once, self.came)
         for view in (self.cards.body if self.cards else None, self.board):
             if view and view is not source:
                 view.words()
         if self.cards and self.cards.body is not source:
             for field in self.cards.body.fields:
                 field.refresh()
+            self.cards.body.refresh_advanced()
 
     def release_header(self):
         """同页切换不会触发换页通知，正在收起的提示条不能继续垫着旧标题栏。"""
@@ -1614,7 +1894,7 @@ class Desk(QWidget):
             if twin.moving and twin.back is not None and twin.geometry().intersects(head):
                 twin.live()
 
-    def unfold(self, tile):
+    def unfold(self, tile, *, open_advanced=False):
         """从卡片原位直接展开，不经过中间小窗。"""
         board = self.board
         at = tile.rect().translated(board.x(), board.y())
@@ -1631,19 +1911,26 @@ class Desk(QWidget):
         self.reset.hide()
         self.undo.hide()
         self.cards = Cards(self, tile.task, tile.settings(), [], self.right)
-        self.back.set('一键日常', 'back', 'go')
+        if open_advanced and self.cards.body.advanced_toggle is not None:
+            self.cards.body.toggle_advanced(True)
+        self.back.set('返回一键日常', 'back', 'glass')
         self.cards.show()
         self.title.put(tile.name, animate=False)
-        self.sub.put('改完直接生效，返回后继续选', animate=False)
+        self.sub.put('按当前设置单独运行，日常勾选和顺序不变', animate=False)
         self.back.show()
         self.refresh()
         self.cards.body.arrange()
+        header = self.cards.body.advanced_toggle
+        if open_advanced and header is not None:
+            top = header.y() - self.cards.offset
+            if top < 0 or top + header.height() > self.cards.viewport().height():
+                self.cards.bar.setValue(header.y() - Cards.TOP)
         if seen(self.right):
             self.grow_cards(at, rows, tile)
 
     def grow_cards(self, at, rows, tile):
         body, d = self.cards.body, self.devicePixelRatioF()
-        top = QPointF(self.cards.x(), self.cards.y())
+        top = QPointF(self.cards.x(), self.cards.y() - self.cards.offset)
         ghost, head = Spring(1, (.24, 1.), .01), Spring(0, (.46, .86), .002)
         movers, springs = [], [ghost, head]
 
@@ -1653,9 +1940,17 @@ class Desk(QWidget):
                 glass.plate(p, at, 'window', d)
 
         movers.append(shade)
-        for i, field in enumerate(body.fields):
+        items = list(body.fields)
+        if body.advanced_toggle is not None and body.advanced_toggle.isVisible():
+            items.append(body.advanced_toggle)
+        if body.advanced_open:
+            items.extend(f for f in body.advanced_fields if f.isVisible())
+        limit = self.right.height() + 40
+        items = [w for w in items if w.geometry().bottom() >= self.cards.offset and w.y() + top.y() < limit]
+        for i, field in enumerate(items):
             end = QRectF(field.geometry()).translated(top)
-            start = rows.get(field.key)
+            key = getattr(field, 'key', None)
+            start = rows.get(key) if key is not None else None
             known = start is not None
             start = start or QRectF(at.x() + 12, at.bottom() - 52, at.width() - 24, 40)
             spring = Spring(0, (.48, .85), .002)
@@ -1718,9 +2013,20 @@ class Desk(QWidget):
             return
         self.close_sheet(True)
         self.release_header()
-        d, top = self.devicePixelRatioF(), QPointF(cards.x(), cards.y() - cards.verticalScrollBar().value())
+        top = QPointF(cards.x(), cards.y() - cards.offset)
         live = seen(self.right)
-        parts = [(QRectF(f.geometry()).translated(top), picture(f), cut(f.lit.x)) for f in cards.body.fields] if live else []
+        parts = []
+        if live:
+            items = list(cards.body.fields)
+            if cards.body.advanced_toggle is not None and cards.body.advanced_toggle.isVisible():
+                items.append(cards.body.advanced_toggle)
+            if cards.body.advanced_open:
+                items.extend(f for f in cards.body.advanced_fields if f.isVisible())
+            limit = self.right.height() + 40
+            for f in items:
+                rect = QRectF(f.geometry()).translated(top)
+                if rect.bottom() > 0 and rect.top() < limit:
+                    parts.append((rect, picture(f), cut(f.lit.x)))
         self.came = self.cards = None
         cards.hide()
         cards.deleteLater()
@@ -1764,41 +2070,85 @@ class Desk(QWidget):
         if base.og.executor.exclusive_owner is None:
             base.og.app.start_controller.start()
 
+    def prepare_once(self, button, tile):
+        from src.daily_flow import consumption_plan as cp, plain
+        need = plain.missing(self.task, tile.key) if tile.task is self.task else ''
+        labels = {'选花多少精力': '先选用量', '选打哪个副本': '先选副本', '选打几次': '先选次数'}
+        config = self.task.config
+        if tile.key == cp.AUTO and config.get(cp.TRAIN_MODE_KEY) == cp.MODE_LEGACY and not config.get(cp.ALLOW):
+            labels[need] = '先开领奖'
+        button.set(labels.get(need, '单次运行'))
+        button.setEnabled(not need and not self.locked())
+
     def run_one(self, tile):
-        # 单跑历练和重案用同一份日常清单，保留多副本、倍率、顺序和授权。
+        from src.daily_flow import plain
+        if not self.board or tile not in self.board.tiles or self.temporary or self.locked():
+            return self.refresh()
+        if tile.task is self.task and plain.missing(self.task, tile.key):
+            # 清空方案后，卡片上的播放键也能直接进入对应的消耗选择。
+            return self.board.open(tile)
+        self.close_sheet(True)
         target = tile.task
-        patch = {t.key: t is tile for t in self.board.tiles} if target is self.task else {}
-        before = {k: target.config.get(k) for k in patch}
-        self.temporary = target, before
+        picked = frozenset(t.key for t in self.board.tiles if self.board.picked(t))
+        restore = None
+        if target is self.task:
+            if not self.plans:
+                return self.hint('日常方案不可用，请检查后重试')
+            try:
+                restore = self.plans.borrow_selection(tile.key)
+            except (ValueError, OSError) as error:
+                return self.hint(str(error))
+        self.temporary = SingleRun(tile, picked, restore)
         try:
-            for key, value in patch.items():
-                target.config[key] = value
-            if any(target.config.get(k) != v for k, v in patch.items()):
-                self.finish_one()
-                return self.hint('勾选没有保存，未启动任务')
-            self.reload()
             self.play(target)
         except Exception:
-            self.finish_one()
+            if self.temporary:
+                self.finish_one()
             raise
 
+    def toggle_came_plan(self):
+        if not self.board or not isinstance(self.came, Today.make) or self.locked():
+            return
+        tile = self.came
+        on = not self.board.picked(tile)
+        self.task.config[tile.key] = on
+        tile.tick(on, (0., 0.))
+        tile.become('')
+        self.board.changed()
+        self.board.place(still=True)
+        self.refresh()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape and self.came is not None and not self.sheet:
+            if not any(m.isVisible() for m in self.window().findChildren(Menu)):
+                self.fold()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def finish_one(self):
-        target, before = self.temporary
-        for key, value in before.items():
-            target.config[key] = value
+        restore = self.temporary.restore
+        if restore:
+            try:
+                restore()
+            except (ValueError, OSError) as error:
+                return self.hint(str(error))
         self.temporary = None
-        if self.board:
-            self.reload()
 
     def press(self):
         """右上角的键。从清单点进来的设置页上只管停止和继续，不从这里开始整个日常。"""
-        task = self.task
-        if self.came is not None and not (base.task_active(task) or task.enabled and task.paused):
+        task = self.temporary.tile.task if self.temporary and self.board else self.task
+        if self.board and (self.came or self.temporary) and not (base.task_active(task) or task.enabled and task.paused):
             return self.refresh()
         if self.temporary and self.board:
-            return self.play(self.temporary[0])
-        if self.board and not base.task_active(task) and not any(self.board.picked(t) for t in self.board.tiles):
-            return self.hint('请先点亮要跑的卡片')
+            return self.play(task)
+        if self.board and not base.task_active(task) and not task.paused:
+            from src.daily_flow import plain
+            picked = [t for t in self.board.tiles if self.board.picked(t)]
+            if not picked:
+                return self.hint('请先点亮要跑的卡片')
+            if all(plain.missing(task, t.key) for t in picked):
+                return self.board.open(picked[0])
         self.play(task)
 
     def play(self, task):
@@ -1816,24 +2166,30 @@ class Desk(QWidget):
     def refresh(self):
         if self.temporary:
             from src.daily_preset_dialog import busy
-            if not busy(self.temporary[0]):     # 从排队到真正开始有一小段什么都不亮，那时还不能把勾选还回去
+            target = self.temporary.tile.task
+            if not busy(target):     # 从排队到开始的空隙里仍要保留本次执行范围
+                self.wait_single.stop()
                 self.finish_one()
+            elif not target.enabled and not base.task_active(target) and not self.wait_single.isActive():
+                # 取消会先移出启动队列，启动线程退出后没有下一次通知。页面隐藏也要归还。
+                self.wait_single.start()
         self.list.refresh()
         if self.shelf:
             self.shelf.refresh()
-        action = self.cards.body.action if self.cards else None
-        if action:
-            action.refresh()
+            self.refresh_timer()
         task = self.task
         if task is None:
             return
         active = base.task_active(task) or bool(self.board and self.temporary)
+        if getattr(task, 'weekly_only', False) is True:
+            self.sub.put(summary(task), animate=False)
         if self.trigger:
             hint = assist_hint(task)
             self.sub.put(hint or summary(task), animate=False)
             self.go.setVisible(bool(hint) and task.executor.connected())
             self.go.set(resume_label(), 'play', 'go')
             self.hold.hide()
+            self.plan_toggle.hide()
             self.power.show()
             if self.power.isChecked() != bool(task.enabled):
                 self.power.blockSignals(True)
@@ -1842,11 +2198,27 @@ class Desk(QWidget):
         else:
             self.power.hide()
             waiting = self.came is not None
-            paused = bool(task.enabled and task.paused)
+            running = self.temporary.tile.task if self.board and self.temporary else task
+            paused = bool(running.enabled and running.paused)
+            self.once.setVisible(isinstance(self.came, Today.make) and not active and not paused)
+            self.plan_toggle.setVisible(isinstance(self.came, Today.make) and not active and not paused)
+            if not self.once.isHidden():
+                self.prepare_once(self.once, self.came)
+            if not self.plan_toggle.isHidden():
+                picked = self.board.picked(self.came)
+                self.plan_toggle.set('移出' if picked else '加入', 'minus' if picked else 'plus')
+                tip = '移出当前方案' if picked else '加入当前方案'
+                self.plan_toggle.setAccessibleName(tip)
+                self.plan_toggle.setToolTip(tip)
+                self.plan_toggle.setEnabled(not self.locked())
+            if self.sheet and self.sheet.once:
+                self.prepare_once(self.sheet.once, self.sheet.tile)
+            if self.sheet and self.sheet.plan_toggle:
+                self.sheet.sync_plan_toggle()
             self.go.setVisible(not waiting or active or paused)
             self.hold.setVisible(bool(task.enabled and task.running and not task.paused) and not waiting)
-            self.go.set('停止' if active else '继续' if paused else '运行',
-                        'stop' if active else 'play', 'stop' if active else 'go')
+            self.go.set('继续' if paused else '停止' if active else '运行',
+                        'stop' if active and not paused else 'play', 'stop' if active and not paused else 'go')
         if self.cards and self.cards.body.config_type is not self.cards.body.task.config_type:
             # 运行后多选项变了，旧控件里还是建表时的那一份。
             body = self.cards.body
@@ -1855,6 +2227,7 @@ class Desk(QWidget):
                 field.hide()
                 field.deleteLater()
             body.fields = []
+            body._clear_advanced_groups()
             body.build()
         ready = self.board is not None or self.cards is not None
         self.reset.setVisible(ready and bool(task.default_config) and not (active and not self.trigger)
@@ -1879,11 +2252,14 @@ class Desk(QWidget):
             self.info.refresh()
         self.arrange()
         self.right.update()
+        self.refresh_timer()
+
+    def refresh_timer(self):
         tasks = [*self.page.onetime_tasks, *self.page.trigger_tasks]
-        if action:
-            tasks.append(action.task)
+        tasks.extend(once for host in self.page.trigger_tasks if (once := registry.advanced_task(host)))
         busy = any(base.task_active(t) for t in tasks if not getattr(t, 'paused', False))
-        if busy and self.isVisible() and not self.window().isMinimized():
+        visible = self.isVisible() and not self.window().isMinimized()
+        if busy and visible:
             if not self.timer.isActive():
                 self.timer.start()
         else:
@@ -1891,6 +2267,14 @@ class Desk(QWidget):
 
     def showEvent(self, _):
         self.refresh()
+        if self.first_show:
+            self.first_show = False
+            QTimer.singleShot(0, self, self.prepare_transition)
+
+    def prepare_transition(self):
+        # Qt 首次 render 还会处理窗口内积压的布局。初次显示后先画一个像素，不等点击时才做。
+        if seen(self.right):
+            self.right.render(QPixmap(1, 1), QPoint(), QRegion(0, 0, 1, 1), QWidget.RenderFlag(0))
 
     def hideEvent(self, _):
         self.timer.stop()
@@ -1967,7 +2351,10 @@ class Watcher(QObject):
         self.desk = desk
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.WindowStateChange and self.desk.isVisible():
+        # 清除本周缓存的原生对话框关闭时没有配置变更信号。
+        activated = event.type() == QEvent.WindowActivate and (
+            self.desk.daily or getattr(self.desk.task, 'weekly_only', False) is True)
+        if (activated or event.type() == QEvent.WindowStateChange) and self.desk.isVisible():
             self.desk.refresh()
         return False
 
@@ -2000,7 +2387,7 @@ def attach(page):
     layout.addWidget(desk, 1)
     page.desk = desk
     base.communicate.task_list_updated.connect(desk.rebuild)
-    desk.watcher = watcher = Watcher(desk)
+    desk.watcher = Watcher(desk)
     QTimer.singleShot(0, desk, desk.settle)
     return True
 

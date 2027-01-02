@@ -1389,7 +1389,8 @@ class Chips(Drawn, QWidget):
 
 # 键名里的字 → (单位, 0 怎么说)
 SAY = (('精力预算', '', '仅单场'), ('预留精力', '', '不预留'), ('体力药', ' 瓶', '不用'), ('最多做几个', ' 个', '不限制'),
-       ('部分领取次数', ' 次', None), ('领取次数', ' 次', '不领奖'), ('失败重挑战', ' 次', '不重打'), ('抓几个', ' 个', None),
+       ('刷取次数', ' 次', '刷到精力用完'), ('部分领取次数', ' 次', None), ('领取次数', ' 次', '不领奖'),
+       ('失败重挑战', ' 次', '不重打'), ('抓几个', ' 个', None),
        ('几个人', ' 人', None), ('几件', ' 件', None), ('至少留', '', '不留'), ('最多花', '', '不限制'),
        ('降低档数', ' 档', None), ('（秒）', ' 秒', None), ('（场）', ' 场', None), ('次数', ' 次', None))
 BIG = (('精力', 30), ('（秒）', 60), ('古董币', 10000))
@@ -1422,7 +1423,7 @@ def brief(option):
     return match[1].strip() if match else option
 
 
-def number(key, value, spec, default):
+def number(key, config, spec, default):
     """数字的范围、步长和写法。"""
     spec = spec if isinstance(spec, dict) else {}
     low = spec.get('min', 0 if not default else 1 if default > 0 else -999999)
@@ -1432,6 +1433,8 @@ def number(key, value, spec, default):
 
     def say(v):
         if v == 0 and zero:
+            if key == '刷取次数' and config.get('自动领取宝箱奖励') is not True:
+                return '0（刷 1 次）'
             return zero
         text = f'{v:g}' if isinstance(v, float) else f'{v:,}'.replace(',', ' ') if abs(v) >= 10000 else str(v)
         return text + unit
@@ -1497,9 +1500,16 @@ class Field(QWidget):
         default = config.get_default(key) if hasattr(config, 'get_default') else task.default_config.get(key)
         value, high = config.get(key), 32 if line else 36
         kind = resolve_config_type(spec, default)
-        if kind == 'drop_down' and not isinstance(default, list):
-            self.choices = list(spec['options'])
-            texts = [tr(str(o)) for o in self.choices]
+        labels = spec.get('choice_labels') if isinstance(spec, dict) else None
+        if labels or (kind == 'drop_down' and not isinstance(default, list)):
+            self.choices = list(labels or spec['options'])
+            texts = [tr(labels[o] if labels else str(o)) for o in self.choices]
+            if labels and spec.get('title'):
+                self.name = tr(spec['title'])
+            if key == '红藤出牌策略':
+                from src.daily_flow.modules.vine_plan import CLASSIC_POLICY, ES_POLICY
+                labels = {CLASSIC_POLICY: '经典', ES_POLICY: '推荐'}
+                texts = [tr(labels.get(o, o)) for o in self.choices]
             at = self.choices.index(value) if value in self.choices else -1
             small = [brief(t) for t in texts]
             if line and len(small) <= 3 and sum(wide(t, 12.5, 600) + 22 for t in small) <= 182:
@@ -1511,8 +1521,14 @@ class Field(QWidget):
         if kind == 'multi_selection':
             self.choices = list(spec['options'])
             self.below = True
-            control = Chips([tr(str(o)) for o in self.choices], [tr(str(o)) for o in value or ()], height=30 if line else 34)
-            control.changed.connect(lambda _: self._write([o for o in self.choices if control.on[tr(str(o))].to]))
+            labels = [tr(str(o)) for o in self.choices]
+            control = Chips(labels, [tr(str(o)) for o in value or ()], height=30 if line else 34)
+
+            def save_selection(chosen):
+                selected = set(chosen)
+                self._write([o for o, label in zip(self.choices, labels, strict=True) if label in selected])
+
+            control.changed.connect(save_selection)
             return control
         if not kind and isinstance(default, bool):
             control = Toggle(bool(value))
@@ -1520,7 +1536,7 @@ class Field(QWidget):
             control.toggled.connect(self._write)
             return control
         if not kind and isinstance(default, (int, float)):
-            low, top, step, say = number(key, value, spec, default)
+            low, top, step, say = number(key, config, spec, default)
             control = Stepper(value if isinstance(value, (int, float)) else default, low, top, step, say, height=high)
             control.changed.connect(self._write)
             return control
@@ -1603,10 +1619,11 @@ class Field(QWidget):
 
     def _editor_width(self, width):
         """框架自带的那几种：输入框给够宽，其余按内容，别把左边的字挤没了。"""
-        most = min(360, width * .52) if self.kind == 'card' else min(180, width * .60)
+        space = width * (.52 if self.kind == 'card' else .60)
         if isinstance(getattr(self.editor, 'list_label', None), ListSummary):
-            self.control.setFixedWidth(round(most))
+            self.control.setFixedWidth(round(min(360, space)))
             return
+        most = min(360 if self.kind == 'card' else 180, space)
         typed = isinstance(self.control, QLineEdit) or self.control.findChild(QLineEdit) is not None
         self.control.setFixedWidth(round(min(most, 260 if typed else max(90, self.control.sizeHint().width()))))
 

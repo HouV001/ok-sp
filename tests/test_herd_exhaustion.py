@@ -138,8 +138,9 @@ class NativeEntry(unittest.TestCase):
         task.config = dict(task.default_config)
         self.assertIs(task.config[herd.STOP_EXHAUSTED], False)
         self.assertIn(herd.STOP_EXHAUSTED, task.advanced_keys)
-        from src.look.desk_meta import groups
-        self.assertEqual([name for name, _, keys, _ in groups(task) if herd.STOP_EXHAUSTED in keys], ['战斗'])
+        from src.look.desk_meta import task_advanced_sections
+        groups = task_advanced_sections(task)
+        self.assertEqual([name for name, keys in groups if herd.STOP_EXHAUSTED in keys], ['更多设置'])
         self.assertLessEqual(len(task.config_description[herd.STOP_EXHAUSTED]), 36)
         task.config[herd.STOP_EXHAUSTED] = True
 

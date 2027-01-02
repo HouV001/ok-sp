@@ -1,6 +1,12 @@
 """内置任务，按原版界面登记顺序排列。不加载任务或界面。"""
 from typing import NamedTuple
 
+MAP_ACCESS = '允许自动修改小地图锁定'
+MAP_TASKS = {
+    'StreetHuntTask': '刷狼人', 'BountyTask': '悬赏', 'HerdTask': '刷怪物材料',
+    'GatherTask': '采集', 'WorkshopRouteTask': '跑图',
+}
+
 MANUAL, PAGE, ASSIST = '手动', '专页', '常驻'
 TOOL, BACKGROUND, LAUNCH = '诊断', '后台', '启动'
 DAILY, GROW, COINS, REST, LIVE = '日常', '角色培养', '古董币获取', '其他任务', '实时辅助'
@@ -68,10 +74,12 @@ TASKS = index((
     Task('HerdTask', MANUAL, GROW, 'claw', f'按培养目标逐处打怪，统计掉落 · {STOP_TIP}'),
     Task('GachaTask', PAGE),
     Task('WorkshopRouteTask', MANUAL, GROW, 'route', f'回放自己录制或工坊下载的路线 · {STOP_TIP}'),
+    Task('ExploreTask', MANUAL, GROW, 'pin', f'沿已核实的短线巡查普通宝箱 · {STOP_TIP}'),
     Task('CombatAssist', ASSIST, LIVE, 'bolt', '进了战斗自动接管，你一动手它就让开', 'AssistTask'),
     Task('AxisTask', ASSIST, LIVE, 'bars', '照你选的轴来打，打开后自动战斗会关掉', 'AssistTask'),
     Task('StoryAssist', ASSIST, LIVE, 'chat', '看到剧情就替你点', 'AssistTask'),
     Task('TravelAssist', ASSIST, LIVE, 'pin', '点一下地图上的图标，直接传过去', 'AssistTask'),
+    Task('NearbyAssist', ASSIST, LIVE, 'search', '停在宝箱旁就提醒你，先点进来勾选', 'AssistTask'),
     Task('FramePumpTask', BACKGROUND),
     Task('LauncherTask', LAUNCH),
     Task('ConnectionCheckTask', TOOL),

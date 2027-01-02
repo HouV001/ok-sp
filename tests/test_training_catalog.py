@@ -37,7 +37,9 @@ class CatalogTest(unittest.TestCase):
         read = Mock(side_effect=AssertionError('走着的时候不该认字'))
         for seen, page, detail in (({'hud_h'}, 'gate_walk', ''), ((), 'unknown', ''),
                                    ({'hud_h', 'training_start', 'training_interact'}, 'open_prompt', ''),
-                                   ({'hud_h', 'training_start'}, 'unknown', '看到了开启历练，没认出交互键')):
+                                   ({'hud_h', 'training_start'}, 'unknown', '看到了开启历练，没认出交互键'),
+                                   ({'hud_h', 'training_take', 'training_interact'}, 'reward_prompt', ''),
+                                   ({'hud_h', 'training_take'}, 'gate_walk', '')):
             asked = []
 
             def hit(name, *area):
@@ -46,7 +48,7 @@ class CatalogTest(unittest.TestCase):
             with self.subTest(seen=seen):
                 view = run.recognize(None, SimpleNamespace(ocr=read), hit, False, '实战锻炼', walking=True)
                 self.assertEqual((view.page, view.detail), (page, detail))
-                self.assertLessEqual(set(asked), {'training_start', 'training_interact', 'training_reward_f', 'hud_h'})
+                self.assertLessEqual(set(asked), {'training_start', 'training_take', 'training_interact', 'training_reward_f', 'hud_h'})
         for seen, page in (({'training_interact', 'training_take'}, 'reward_prompt'), ({'training_take'}, 'unknown'),
                            ({'hud_h', 'hud_alt'}, 'reward_world'), ({'hud_h'}, 'unknown'), ({'hud_alt'}, 'unknown')):
             with self.subTest(reward=seen):
@@ -81,6 +83,31 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(read(), ('list', (870,795)))
         self.seen['notice'] = (960,414)
         self.assertIsNone(read())
+
+    def test_last_row_title_alone_requires_a_visible_template_and_safe_click(self):
+        def locate(x, y):
+            return list_target(_Frame(), self.hit, '腐化实验', lambda box: [('腐化实验', x, y)])
+
+        self.assertEqual(locate(848, 739), ('scroll', (1160, 672)))
+        for y in (690, 750):
+            self.seen['catalog_decay'] = (848, y)
+            self.assertEqual(locate(848, y), ('list', (848, y)))
+        for y in (689, 751):
+            self.seen['catalog_decay'] = (848, y)
+            self.assertEqual(locate(848, y), ('scroll', (1160, 672)))
+
+    def test_clipped_decay_card_only_when_template_and_label_agree(self):
+        self.seen['catalog_decay'] = (848,739)
+        def locate(*words):
+            return list_target(_Frame(), self.hit, '腐化实验', lambda box: words)
+        label = ('腐化实验',849,738)
+        self.assertEqual(locate(('重力实验',849,532),label,('潜质突破材料-腐化',824,768)),
+                         ('list',(848,739)))
+        for words in [(), (('纯化实验',849,738),), (('腐化实验',849,533),),
+                      (('腐化实验',801,739),), (label,('腐化实验',850,700))]:
+            self.assertEqual(locate(*words),('scroll',(1160,672)))
+        self.seen['notice'] = (960,414)
+        self.assertIsNone(locate(label))
 
     def test_tab_selected_card_and_matching_price(self):
         read = lambda: list_target(_Frame(), self.hit, '滚石的炮火')

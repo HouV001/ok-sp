@@ -52,7 +52,8 @@ def run(task, modules, errors=()):
                              lease_manager=WindowLeaseManager(), propagate_exceptions=errors).run()
 
 
-MORE = [*order.EXTRAS.values()]     # 日常做完接着跑的，总排在最后
+MORE = [*order.EXTRAS.values()]
+IDLE, HOTEL = order.EXTRAS['extra_idle'], order.EXTRAS['extra_hotel']
 
 
 def setUpModule():
@@ -64,6 +65,19 @@ def tearDownModule():
 
 
 class OrderTests(unittest.TestCase):
+    def test_energy_order_only_changes_for_default_plans(self):
+        from src.daily_flow import extras
+        for saved in ({}, {order.KEY: []}):
+            config = {**saved, WEEK: True, HOTEL: True, TRAIN: True}
+            self.assertEqual([k for k in order.arranged(config) if config.get(k)], [WEEK, HOTEL, TRAIN])
+            schedule = extras.Schedule(extras.chosen(config))
+            self.assertEqual(schedule.split(steps([]), config), {'training': [HOTEL]})
+            self.assertFalse(schedule.tail)
+        for custom in ([TRAIN, HOTEL, WEEK], [*order.DAILY, *MORE]):
+            config = {order.KEY: custom.copy()}
+            self.assertEqual([k for k in order.arranged(config) if k in custom], custom)
+            self.assertEqual(config[order.KEY], custom)
+
     def test_original_interface_always_runs_in_the_original_order(self):
         with patch.object(order, 'shown', False):
             saved = {order.KEY: [BADGE, ROAM, LETTER]}
@@ -98,8 +112,20 @@ class OrderTests(unittest.TestCase):
         wanted = [LETTER, *[key for key in order.DAILY if key != LETTER], *MORE]
         self.assertEqual(order.save(saved, wanted), wanted)
         self.assertEqual(order.arranged(saved), wanted)
-        order.save(saved, order.DAILY)
+        order.save(saved, order.DEFAULT)
         self.assertEqual(saved[order.KEY], [])
+
+    def test_extras_can_lead_and_split_the_daily_order(self):
+        for first, middle in ((IDLE, HOTEL), (HOTEL, IDLE)):
+            with self.subTest(first=first):
+                saved = {}
+                wanted = [first, LETTER, middle, *(k for k in order.DEFAULT if k not in (first, LETTER, middle))]
+                self.assertEqual(order.save(saved, wanted), wanted)
+                self.assertEqual(order.arranged(saved), wanted)
+                self.assertEqual(order.place(LETTER, saved, 30), 20)
+                with patch.object(order, 'shown', False):
+                    self.assertEqual(order.arranged(saved), list(order.DEFAULT))
+                    self.assertEqual(order.stored_order(saved), wanted)
 
     def test_modules_run_in_the_saved_order(self):
         for wanted in (list(reversed(order.DAILY)), [ROAM, ESTATE, BADGE, LETTER, REP, ACH, WEEK, PRESENT, HELP, TRAIN]):
@@ -141,14 +167,24 @@ class LockTests(Fixture):
                 report = DailyOrchestrator(task, [mail, gift], ActionGateway(task, self.journal), config=saved,
                                            lease_manager=WindowLeaseManager()).run()
                 self.assertEqual(len(report.modules), 2)
-                for record in self.journal.scoped_records().values():
-                    self.archive(record)
+                self.journal = type(self.journal)(self.journal.path)
 
 
 class ProgressTests(unittest.TestCase):
     def task(self, **more):
         saved = config(**{HELP: False}, **more)
         return SimpleNamespace(config=saved, manual_daily=True, running=True, info={})
+
+    def test_progress_plan_follows_interleaved_selection(self):
+        wanted = [HOTEL, LETTER, IDLE, ESTATE]
+        task = self.task(**{order.KEY: [*wanted, *order.DEFAULT], IDLE: True, HOTEL: True})
+        modules = [step for step in steps([]) if step.module_id in ('mail', 'estate')]
+        order.follow(task, DailyReport.create(), modules)
+        self.assertEqual(task.daily_round.plan, wanted)
+        order.begin(task, 'extra_hotel')
+        shown = order.progress(task)
+        self.assertEqual(list(shown), wanted)
+        self.assertEqual(shown[HOTEL][0], 'now')
 
     def test_every_stage_is_visible_while_running(self):
         task, seen, log = self.task(), {}, []
@@ -201,19 +237,6 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual((shown[ESTATE][0], shown[LETTER][:2]), ('done', ('fail', '中途停止')))
         self.assertNotIn(ROAM, shown)
 
-    def test_old_record_blocks_the_whole_round(self):
-        class Busy(NoPendingJournal):
-            def has_pending(self):
-                return True
-
-            def pending_message(self):
-                return '存在未核验的操作，待核文件=daily-pending.json 操作=mail:mail-1'
-
-        task = self.task()
-        DailyOrchestrator(task, steps([]), ActionGateway(task, Busy()), config=task.config,
-                          lease_manager=WindowLeaseManager()).run()
-        self.assertEqual({value[:2] for value in order.progress(task).values()}, {('skip', '未开始')})
-
     def test_skipped_while_building_is_shown_at_once(self):
         task = self.task()
         task._build_skips = [ModuleResult('training', ModuleStatus.NOT_AUTHORIZED, '历练', note='请选择分类和副本')]
@@ -256,6 +279,29 @@ class DailyTaskTests(unittest.TestCase):
         from tests.test_task_settings import make
         self.task = make('DailyUnifiedTask')
         self.task.config = dict(self.task.default_config)
+
+    def test_hotel_preview_respects_chest_cost_and_shared_limit_for_zero_runs(self):
+        from src.daily_flow import reward_budget
+        from src.tasks.DailyUnifiedTask import preview
+        from tests.test_task_settings import make
+        hotel = make('HotelTask')
+        self.task.executor.onetime_tasks = [hotel]
+        config = {HOTEL: True, reward_budget.ENABLED: True, reward_budget.ENERGY_LIMIT: 350}
+        shared = reward_budget.SharedBudget.start(config)
+        for claim, expected in ((False, 0), (True, 240)):
+            hotel.config = {'自动领取宝箱奖励': claim, '领奖倍率': '双倍领取', '刷取次数': 0}
+            line = next(preview(self.task, config, shared, SimpleNamespace(cost=0, max_energy=0)))
+            self.assertTrue(line.endswith(f'预计最多消耗 {expected}'), line)
+
+    def test_skipped_training_stays_after_the_hotel_in_the_default_report(self):
+        from src.tasks import DailyUnifiedTask as entry
+        config = {WEEK: True, HOTEL: True, TRAIN: True}
+        report = DailyReport.create()
+        report.modules.append(ModuleResult('extra_hotel', ModuleStatus.COMPLETED, HOTEL))
+        skipped = [ModuleResult('training', ModuleStatus.NOT_AUTHORIZED, TRAIN),
+                   ModuleResult('weekly_review', ModuleStatus.NOT_AUTHORIZED, WEEK)]
+        entry._insert_build_skips(report, skipped, config, {})
+        self.assertEqual([m.module_id for m in report.modules], ['weekly_review', 'extra_hotel', 'training'])
 
     def test_default_matches_the_real_modules(self):
         from src.tasks import DailyUnifiedTask as entry

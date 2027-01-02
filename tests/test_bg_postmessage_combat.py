@@ -236,8 +236,7 @@ class BackgroundLiveInputTests(unittest.TestCase):
                     # ok-script DeviceManager 仅在 isinstance 不匹配时重新创建交互实例。
                     active = old if isinstance(old, selected) else selected(old.capture)
                     self.assertIs(type(active), selected)
-                    task = SimpleNamespace(executor=SimpleNamespace(interaction=active))
-                    self.assertEqual(background_clicks(task), selected is not windows.地产前台键鼠)
+                    self.assertEqual(background_clicks(active), selected is not windows.地产前台键鼠)
                     self.assertEqual(active.window_pos, selected is windows.后台WindowPos)
 
     def test_window_switch_applies_to_all_desktop_input_factories(self):
@@ -247,9 +246,10 @@ class BackgroundLiveInputTests(unittest.TestCase):
         adapter = windows.后台PostMessage.__new__(windows.后台PostMessage)
         adapter.capture = MagicMock()
         task = SimpleNamespace(executor=SimpleNamespace(interaction=adapter))
+        # 先加载 EstateInput，避免首次导入时让它继承模拟的 LiveInput。
         with patch('src.config.host_input_ready', return_value=True), \
                 patch.object(estate_live, '_advanced_enabled', return_value=True), \
-                patch.object(estate_live, 'LiveInput') as live, patch('src.estate_input.EstateInput') as estate:
+                patch('src.estate_input.EstateInput') as estate, patch.object(estate_live, 'LiveInput') as live:
             self.assertTrue(Assist.wants_background(task))
             for factory, driver in [(adapter.foreground_input, live), (adapter.background_input, live),
                                     (adapter.estate_input, estate)]:
@@ -281,6 +281,31 @@ class BackgroundLiveInputTests(unittest.TestCase):
                 native.click_client('training_tab', (600, 230), MagicMock(side_effect=[None, RuntimeError('画面变化')]))
             post.click.assert_not_called()
             self.assertFalse(native.acting)
+
+    def test_claim_press_boundary_in_foreground_and_background(self):
+        from src.daily_flow.reward_result import ClaimClick
+        for background in (False, True):
+            with self.subTest(background=background):
+                native, post, _, capture = self._make_bg_input(fg_hwnd=100, background=background)
+                native._settle_cursor = MagicMock()
+                native._wait_keys_clear = MagicMock()
+                native.check = MagicMock()
+                native.click = MagicMock()
+                native._post = post if background else None
+                capture.get_abs_cords.return_value = (610, 250)
+                press = post.click if background else native.click
+                with (patch.object(estate_live.win32gui, 'GetForegroundWindow', return_value=999),
+                      patch.object(estate_live.win32gui, 'ClientToScreen', return_value=(610, 250))):
+                    attempt = ClaimClick()
+                    with self.assertRaises(RuntimeError):
+                        attempt.send(native, 'training_confirm', (600, 230), MagicMock(side_effect=RuntimeError))
+                    self.assertFalse(attempt.possible)
+                    press.assert_not_called()
+                    press.side_effect = RuntimeError('按下后异常')
+                    with self.assertRaisesRegex(RuntimeError, '按下后异常'):
+                        attempt.send(native, 'training_confirm', (600, 230), lambda: None)
+                    self.assertTrue(attempt.possible)
+                    press.assert_called_once()
 
     def test_combat_mouse_buttons_use_only_the_background_window(self):
         from src.daily_flow.modules import combat
@@ -315,7 +340,6 @@ class BackgroundLiveInputTests(unittest.TestCase):
         capture.capture_hwnd = target_hwnd
         post = MagicMock()
         with patch.object(estate_live, '_selected', identity), \
-                patch.object(estate_live, 'LOCK') as lock_path, \
                 patch.object(estate_live.Window, 'identify', return_value=identity), \
                 patch.object(estate_live, 'integrity', return_value=0x2000), \
                 patch.object(estate_live, 'host_input_ready', return_value=True), \
@@ -323,9 +347,7 @@ class BackgroundLiveInputTests(unittest.TestCase):
                 patch.object(estate_live.win32api, 'GetAsyncKeyState', return_value=0), \
                 patch.object(estate_live.PynputInteraction, '__init__', lambda self, *a, **kw: setattr(self, 'hwnd_window', capture.hwnd_window) or setattr(self, 'capture', capture)), \
                 patch.object(estate_live, 'PostMessageInteraction', return_value=post):
-            lock_path.exists.return_value = False
             native = estate_live.LiveInput(capture, background=background, sync_cursor=sync_cursor, window_pos=window_pos)
-            capture.hwnd_window.visible_monitors.append(native)
             if not sync_cursor and not window_pos:
                 capture.hwnd_window.visible_monitors.append(post)
         return native, post, identity, capture
@@ -1479,7 +1501,8 @@ class CombatAssistBackgroundTests(unittest.TestCase):
 
     def test_story_background_filters_off_game_input_and_yields_on_return(self):
         task = SimpleNamespace(_skips=0, on_foreground=MagicMock(side_effect=[False, True]))
-        def story(native, lease, *, lost_after, player_acting):
+        def story(native, lease, *, lost_after, player_acting, player):
+            self.assertIs(player, raw)
             self.assertFalse(player_acting())
             self.assertTrue(player_acting())
             return 1
@@ -1588,6 +1611,7 @@ class CombatAssistBackgroundTests(unittest.TestCase):
         fight.config[AssistTask.BG_INPUT] = True
         fight.enable()
         executor = SimpleNamespace(trigger_tasks=[fight], current_task=None, onetime_task_queue=[],
+                                   get_task_by_class_name={'CombatAssist': fight}.get,
                                    paused=False, pause=MagicMock(), start=MagicMock())
         controller = SimpleNamespace(starting=False, cancel_start=MagicMock())
         logic = overlay_keys.QuickToggleLogic()

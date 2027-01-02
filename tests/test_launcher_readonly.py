@@ -93,3 +93,46 @@ class LauncherReadonlyTests(unittest.TestCase):
         button.FindAll.side_effect = RuntimeError('tree unavailable')
         with self.assertRaisesRegex(RuntimeError, 'tree unavailable'):
             reader.launcher_button_status(button, uia, api)
+
+    def test_global_games_folder_is_the_global_client(self):
+        """#1000：国际服启动器把游戏装在旁边的 SilverPalaceGamesGlobal，不在启动器目录里。"""
+        tail = r'\Silver Palace\SilverPalace\Binaries\Win64\SilverPalaceClient-Win64-Shipping.exe'
+        for root, is_global in ((r'C:\SilverPalace\SilverPalaceGamesGlobal', True),
+                                ('D:/Games/silverpalacegamesglobal', True),
+                                (r'C:\SilverPalace\SilverPalaceGamesGlobal_backup', False),
+                                (r'C:\SilverPalace\SilverPalaceGamesCN', False)):
+            with self.subTest(root=root):
+                self.assertIs(reader.global_install(root + tail), is_global)
+
+    def test_client_edition_knows_games_outside_the_launcher_folder(self):
+        tail = '/SilverPalace/Binaries/Win64/SilverPalaceClient-Win64-Shipping.exe'
+        for root, edition in ((r'E:\TapTap\PC Games\754910\taptap\Game\Silver Palace Tap', 'cn'),
+                              ('D:/SilverPalaceLauncherCN/Silver Palace', 'cn'),
+                              (r'C:\SilverPalace\SilverPalaceGamesGlobal\Silver Palace', 'global'),
+                              ('D:/SilverPalaceLauncherGlobal/Silver Palace', 'global'),
+                              (r'E:\Games\Silver Palace Epic', 'global'),
+                              (r'E:\TapTap\PC Games\754910_backup\taptap\Game\Silver Palace Tap', None),
+                              (r'E:\TapTap\PC Games\123456\taptap\Game\Silver Palace Tap', None),
+                              (r'E:\PC Games\754910\taptap\SilverPalaceLauncherGlobal', None),
+                              ('D:/SilverPalaceLauncherCN/SilverPalaceLauncherGlobal', None),
+                              ('D:/SilverPalaceLauncherCN/SilverPalaceGamesGlobal', None),
+                              ('D:/SilverPalaceLauncherCN/Silver Palace Epic', None),
+                              (r'E:\PC Games\754910\taptap\SilverPalaceGamesGlobal', None),
+                              ('D:/Games/Silver Palace', None)):
+            with self.subTest(root=root):
+                self.assertEqual(reader.client_edition(root + tail), edition)
+        self.assertIsNone(reader.client_edition(None))
+        # 核对启动器仍按原来的规则，不因为游戏在 TapTap 目录就当成国服启动器。
+        self.assertIsNone(reader.launcher_edition(r'E:\TapTap\PC Games\754910\taptap\Launcher.exe'))
+
+    def test_epic_global_paths_are_classified_as_global(self):
+        epic_game = (r'D:\EpicLibrary\SilverPalaceLauncherEpic\epic\Game'
+                     r'\Silver Palace Epic\SilverPalace\Binaries\Win64\SilverPalaceClient-Win64-Shipping.exe')
+        custom_epic_game = r'E:\Games\Silver Palace Epic\SilverPalace\Binaries\Win64\SilverPalaceClient-Win64-Shipping.exe'
+        epic_launcher = r'D:\EpicLibrary\SilverPalaceLauncherEpic\epic\Launcher.exe'
+        self.assertTrue(reader.global_install(epic_game))
+        self.assertTrue(reader.global_install(custom_epic_game))
+        self.assertEqual(reader.launcher_edition(epic_launcher), 'global')
+        self.assertFalse(reader.launcher_edition_conflict(epic_launcher))
+        self.assertTrue(reader.launcher_edition_conflict(
+            r'D:\SilverPalaceLauncherCN\SilverPalaceLauncherEpic\epic\Launcher.exe'))

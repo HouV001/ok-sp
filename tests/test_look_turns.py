@@ -280,10 +280,44 @@ class TurnTests(unittest.TestCase):
     def settings(self, pending=0):
         """带着「设置」那几页的窗口，和它左边那一列。"""
         from src.look.settings import Side
-        self.enterContext(patch('src.overview._status', return_value=(['一笔'] * pending, '')))
-        win = self.window(('通知', '诊断', '待核验', '关于'))
+        win = self.window(('通知', '诊断', '关于'))
         win.side = Side(win)
         return win, win.side
+
+    def test_system_settings_have_their_own_page(self):
+        from ok import og
+        from ok.ui.qt.MainWindow import MainWindow
+        from src.look.advanced import Advanced, CATEGORIES, Group, sections
+
+        self.assertNotIn('系统', CATEGORIES)
+        win, side = self.settings()
+        win._pages['任务'].desk.daily_task = object()
+        win._pages['任务'].desk.board = None
+        config = {'日志小窗': False}
+        option = SimpleNamespace(default_config=config.copy(), config_type={}, config_description={})
+        store = SimpleNamespace(config_options={'高级': option}, get_config={'高级': config}.__getitem__)
+        self.enterContext(patch.object(og, 'executor', SimpleNamespace(global_config=store)))
+        groups = list(sections('系统', {}))
+        self.assertEqual([title for title, _, _ in groups], ['启动和结束', '显示和快捷键', '窗口和输入'])
+        system = Advanced(win, system=True)
+        MainWindow.add_page(win, system, 'settings', '系统', 'run')
+        win.dock.sync()
+        self.click(win.dock, '设置')
+        self.rest(win)
+        self.press(side, '系统')
+        self.rest(win)
+        self.assertIs(win.stack.currentWidget(), system)
+        self.assertIsNone(system.tabs)
+        field, = system.scroll.widget().findChild(Group).fields
+        field.control.click()
+        self.rest(win)
+        self.assertTrue(config['日志小窗'])
+        self.press(side, '设置')
+        self.rest(win)
+        self.press(side, '系统')
+        self.rest(win)
+        field, = system.scroll.widget().findChild(Group).fields
+        self.assertTrue(field.control.isChecked())
 
     def test_the_pages_of_settings_stand_in_one_column(self):
         from src.look.settings import PAD
@@ -309,21 +343,6 @@ class TurnTests(unittest.TestCase):
         self.rest(win)
         self.assertTrue(side.isHidden())
         self.assertEqual(win.stack.contentsMargins().left(), 0)
-
-    def test_tools_and_pending_records_join_the_column_only_when_needed(self):
-        win, side = self.settings(pending=2)
-        self.click(win.dock, '设置')
-        self.rest(win)
-        self.assertEqual((side.names, side.count), (['设置', '通知', '日志', '待核验', '关于'], 2))
-        last = side.box('关于').top()
-        win.dock.go('设置', '诊断')
-        self.rest(win)
-        self.assertEqual(side.names, ['设置', '通知', '日志', '诊断', '待核验', '关于'])
-        self.assertEqual(side.box('关于').top(), last + side.STEP)
-        self.press(side, '关于')
-        self.rest(win)
-        self.assertNotIn('诊断', side.names)
-        self.assertEqual(side.box('关于').top(), last)
 
     def test_the_route_editor_belongs_to_routes_and_not_to_settings(self):
         win = self.window(('路线编辑', '诊断'))

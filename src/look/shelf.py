@@ -13,7 +13,7 @@ from ok.ui.qt.kit import Dialog
 from ok.ui.qt.tasks import tasks_page as base
 from src import axis_local, task_registry as registry
 from src.daily_flow import axis
-from src.look.controls import LEFT, Chips, Menu, Pill, Segments, Toggle, blend, font, gradient, short, solid, symbol, tone, wide
+from src.look.controls import LEFT, Menu, Pill, Segments, Toggle, blend, font, gradient, short, solid, symbol, tone, wide
 from src.look.board import Board, More, Sliding, Tile, summary
 from src.look.desk_meta import common, spec, symbol_of
 from src.look.desk_meta import short as brief
@@ -22,9 +22,7 @@ from src.look.today import Today
 from src.task_registry import LIVE
 
 SINGLE, ASSIST = '路线', '辅助'
-SAY = {SINGLE: '选好去哪里，点「开始」它就替你跑。点卡片改更多设置', ASSIST: '滑开就在帮忙，关掉就不管。点卡片改更多设置'}
-# 摆在外面的字要短。没写在这里的开关不摆出来，仍在它自己的设置页里
-TICKS = {'左键长按普攻': '普攻', '右键格挡': '格挡', 'Shift 闪避': '闪避'}
+SAY = {SINGLE: '选好去哪里，点「开始」它就替你跑。点卡片改更多设置', ASSIST: '滑开就开始帮忙，按 F10 停止'}
 CHOICES = {'只提醒，我自己打': '只提醒我', '程序打': '替我打'}
 FOLLOW = {'AxisTask': '打轴'}      # 有自己一整页的那几样
 
@@ -222,20 +220,7 @@ def few(task, key):
 
 def deep(task):
     """还有这一行里放不下的设置，才另有一页。"""
-    return bool(getattr(task, 'advanced_keys', ())) or any(
-        brief(key) not in TICKS and not few(task, key) for key in common(task))
-
-
-def few(task, key):
-    """两三格就放得下的选项，做成滑块；放不下的是空的。"""
-    words = [CHOICES.get(o, str(o)) for o in spec(task, key).get('options') or ()]
-    return words if len(words) in (2, 3) and max(map(len, words)) <= 5 else []
-
-
-def deep(task):
-    """还有这一行里放不下的设置，才另有一页。"""
-    return bool(getattr(task, 'advanced_keys', ())) or any(
-        brief(key) not in TICKS and not few(task, key) for key in common(task))
+    return any(not few(task, key) for key in common(task))
 
 
 class Helper(Tile):
@@ -246,12 +231,6 @@ class Helper(Tile):
         super().__init__(owner, name_of(task), name_of(task), symbol_of(task), summary(task), task=task, group=group, on=bool(task.enabled))
         self.options, self.reads, self.link = [], [], None
         desk = owner.desk
-        ticks = {key: TICKS[brief(key)] for key in common(task) if brief(key) in TICKS}
-        if ticks:
-            chips = Chips(ticks.values(), self.ticked(ticks), owner, 40, True)
-            chips.setFixedSize(chips.sizeHint())
-            chips.changed.connect(lambda chosen: [self.write(key, text in chosen) for key, text in ticks.items()])
-            self.add(chips, '要它做的', lambda: chips.set_chosen(self.ticked(ticks)))
         for key in common(task):
             if words := few(task, key):
                 options = list(spec(task, key)['options'])
@@ -259,8 +238,18 @@ class Helper(Tile):
                 bar.picked.connect(lambda i, key=key, options=options: self.write(key, options[i]))
                 self.add(bar, brief(key), lambda bar=bar, key=key, options=options:
                          bar.current == self.at_(key, options) or bar.set_current(self.at_(key, options)))
+        once = registry.advanced_task(task)
+        if once:
+            single = Pill('soft', once.entry_title, 'play', owner)
+            single.clicked.connect(lambda: desk.play(once))
+
+            def refresh_once():
+                active = base.task_active(once)
+                single.set('停止' if active else once.entry_title, 'stop' if active else 'play')
+
+            self.add(single, once.entry_title, refresh_once)
         page = FOLLOW.get(type(task).__name__)
-        if page in desk.window().dock.pages:
+        if page and page in desk.window().dock.pages:
             self.link = More(owner, '', 'next', 14)
             self.link.clicked.connect(lambda: desk.open_page(page))
             self.add(self.link, '用哪套轴', lambda: None)
@@ -271,15 +260,19 @@ class Helper(Tile):
         if not self.deep:
             self.sink = 1.
             self.switch.setToolTip(getattr(task, 'instructions', None) or '')
-        self.switch.toggled.connect(lambda on: (desk.switch(task, on), owner.refresh()))
+        self.switch.toggled.connect(self.toggle)
+
+    def toggle(self, on):
+        if on and self.link and not self.show_axis():
+            self.owner.refresh()
+            return self.link.clicked.emit()
+        self.owner.desk.switch(self.task, on)
+        self.owner.refresh()
 
     def add(self, control, name, read):
         control.setAccessibleName(name)
         self.options.append(control)
         self.reads.append(read)
-
-    def ticked(self, ticks):
-        return [text for key, text in ticks.items() if self.task.config.get(key)]
 
     def at_(self, key, options):
         value = self.task.config.get(key)
@@ -297,6 +290,7 @@ class Helper(Tile):
         self.link.text = short(name or '选一套轴', 14, 400, 150)
         self.link.setFixedSize(round(wide(self.link.text, 14)) + 48, 40)
         self.link.update()
+        return name
 
     def needs(self):
         return sum(o.width() for o in self.options) + 10 * max(0, len(self.options) - 1)
@@ -395,6 +389,29 @@ class Helpers(Shelf):
             for read in tile.reads:
                 read()
 
+    def more(self):
+        from src.look.desk_meta import task_advanced_keys
+        desk, rows, seen_names = self.desk, [], set()
+        for tile in self.tiles:
+            host = tile.task
+            host_name = type(host).__name__
+            if host_name not in seen_names and task_advanced_keys(host):
+                seen_names.add(host_name)
+                label = {'CombatAssist': '常驻战斗设置', 'AxisTask': '打轴设置'}.get(
+                    host_name, f'{tile.name}设置')
+                rows.append((label, lambda t=host: desk.page.select_task(t)))
+            once = registry.advanced_task(host)
+            once_name = type(once).__name__ if once is not None else ''
+            if once is not None and once_name not in seen_names and task_advanced_keys(once):
+                seen_names.add(once_name)
+                label = {'CombatTask': '只打一场设置'}.get(
+                    once_name, f'{once.entry_title}设置')
+                rows.append((label, lambda t=once: desk.page.select_task(t)))
+        if not rows:
+            return
+        desk.menu = Menu(desk.dots, [label for label, _ in rows], -1, lambda i: rows[i][1]())
+        desk.menu.popup()
+
 
 class RoadBar(Segments):
     def keyPressEvent(self, event):
@@ -433,8 +450,7 @@ class Road(Helper):
         self.areas = {}
         self.error = ''
         if kind == 'hunt':
-            from src.daily_flow.modules.combat import ATTACK, OPTIONAL
-            self.keys = ('打几处就停', ATTACK, *OPTIONAL.values())
+            self.keys = ('打几处就停',)
         elif kind == 'gather':
             self.keys = ('轮数',)
 
@@ -515,7 +531,7 @@ class Road(Helper):
                 self.choices = {first: self.choices[first], **self.choices}
             count = sum(map(len, areas.values()))
             self.text = ('照培养目标去打' + (f'，自带 {count} 处狼人' if count else '') if hunt else
-                         '沿路走过去，材料自己捡起来' if self.rows else '还没有路，先在下面录一条')
+                         '沿路走过去，材料自己捡起来' if self.rows else '点卡片按材料找路，或在下面录一条')
             if self.rows:
                 result = self.task.route_option('上次')
                 if result:
@@ -651,6 +667,63 @@ class Road(Helper):
         owner.refresh()
 
 
+class Exploration(Tile):
+    """独立任务，点击卡片进入设置和本次进度，不参与路段录制或工坊选择。"""
+    sink = .994
+
+    def __init__(self, owner, task):
+        super().__init__(owner, 'explore', name_of(task), symbol_of(task), '', task=task, on=False)
+        self.switch = Pill('back', '开始', 'play', owner, least=132)
+        self.switch.clicked.connect(self.play)
+
+    def play(self):
+        active = self.owner.active()
+        if active not in (None, self):
+            return
+        request = self.task.review_request
+        if active is self or not request:
+            self.task.approved_review = ''
+            self.owner.desk.play(self.task)
+            return
+        dialog = Dialog(self.owner, '核对探索进度', request[0], ok_text='已核对，继续', cancel_text='取消', width=420)
+        try:
+            if not dialog.exec() or self.owner.active() or self.task.review_request is not request:
+                return
+            self.task.approved_review = request[1]
+            self.owner.desk.play(self.task)
+        finally:
+            if not base.task_active(self.task):
+                self.task.approved_review = ''
+            dialog.deleteLater()
+
+    def click(self, _):
+        self.owner.desk.page.select_task(self.task)
+
+    def lay(self):
+        rect = self.rect()
+        x = rect.right() - 26 - self.switch.width()
+        self.switch.move(round(x), round(rect.center().y() - self.switch.height() / 2))
+
+    def face(self, p, rect, d, count=0., turn=0., arrow=1.):
+        box = QRectF(rect.left() + 22, rect.center().y() - 27, 54, 54)
+        room = rect.right() - self.switch.width() - box.right() - 60
+        paint_head(p, box, 19, self, 17.5, room, d)
+
+    def refresh(self, active):
+        self.live = active is self
+        self.switch.setEnabled(self.live or not active)
+        stats = self.task.info.get('探索统计')
+        if self.live:
+            self.switch.set('停止', 'stop', 'stop')
+            text = self.task.info.get('探索进度') or '正在检查，按 F10 停止'
+        else:
+            self.task.approved_review = ''
+            self.switch.set('核对进度' if self.task.review_request else '开始', 'play', 'back')
+            text = self.task.info.get('结果') or stats or self.task.exploration_summary()
+        self.say.put(str(text).splitlines()[0])
+        self.switch.setToolTip(f'{text}\n{stats}' if stats and stats != text else str(text))
+
+
 class Singles(Helpers):
     option_top = 72
 
@@ -669,6 +742,9 @@ class Singles(Helpers):
             self.rec = Road(self, None, '录一条新路', 'pen', 'record')
             self.tiles.append(self.rec)
         self.roads = self.tiles.copy()
+        self.explore = Exploration(self, tasks['ExploreTask']) if 'ExploreTask' in tasks else None
+        if self.explore:
+            self.tiles.insert(len(self.runs), self.explore)
         self.count = Spring(0, POP, .002)  # 小窗的背景会调用 Board.scene
         self.previous = None
         for tile in self.roads:
@@ -692,7 +768,10 @@ class Singles(Helpers):
         y = float(self.TOP)
         for tile in self.tiles:
             tile.w = room
-            tile.high = (120 if self.low and tile.options else 110) if tile in self.roads else 82
+            if tile in self.roads:
+                tile.high = 120 if self.low and tile.options else 110
+            else:
+                tile.high = 110 if tile is self.explore else 82
             self.put(tile, self.LEFT, y, still)
             y += tile.high + 12
         self.step = 132 if self.low else 122
@@ -702,6 +781,8 @@ class Singles(Helpers):
     def slid(self):
         for tile in self.roads:
             tile.lay()
+        if self.explore:
+            self.explore.lay()
         for veil in self.veils:
             veil.cover()
 
@@ -755,6 +836,7 @@ class Singles(Helpers):
         if desk.note is None:
             desk.note = Help(desk)
         desk.note.tell(SimpleNamespace(name='路线', instructions=(
+            '自动探索可直接选择区域和开箱上限，无需录路。点卡片查看支持范围和本次进度。\n'
             '刷怪前先开简化模式，在历练里设好培养目标。「全部」按目标依次去打。\n'
             '采集选「全部」会按勾选顺序跑。点采集卡片可按材料找路。\n'
             '录路时等落地提示再走，走完点「结束」或按 F10。打怪的路走到怪跟前，开打也会保存。\n'
@@ -792,6 +874,8 @@ class Singles(Helpers):
     def active(self):
         if self.recording():
             return self.rec
+        if self.explore and (base.task_active(self.explore.task) or self.explore.task.running):
+            return self.explore
         return next((t for t in self.runs.values() if base.task_active(t.task) or t.task.running), None)
 
     def saved(self, tile, before):
@@ -830,7 +914,7 @@ class Singles(Helpers):
                 else:
                     self.rec.say.put('正在录，走完点「结束」，或按 F10')
         active = self.active()
-        if self.previous and self.previous is not active and self.previous is not self.rec:
+        if self.previous in self.runs.values() and self.previous is not active:
             self.attempt(self.previous, lambda: self.result(self.previous))
         self.previous = active
         if not active:
@@ -854,6 +938,8 @@ class Singles(Helpers):
                 t.say.put('正在跑，点「停止」或按 F10')
             else:
                 t.switch.set('开始', 'play', 'go' if t.key == 'hunt' else 'back')
+        if self.explore:
+            self.explore.refresh(active)
         for t in self.others:
             t.show_now()
 

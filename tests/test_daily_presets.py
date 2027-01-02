@@ -40,7 +40,7 @@ class PresetTests(TestCase):
         self.assertEqual(config, original)
         self.assertEqual(set(data), {'schema', 'order', 'enabled', 'options'})
         self.assertEqual(data['schema'], 1)
-        self.assertEqual(data['order'], list(order.KEYS))
+        self.assertEqual(data['order'], [presets.IDS[key] for key in order.DEFAULT])
         self.assertCountEqual(data['enabled'], ['estate', 'mail', 'extra_bounty'])
         self.assertEqual(data['options'], dict(group='日常筹备', target='实战锻炼',
                                                budget=180, reserve=30, rate=1, timeout=600, report=True))
@@ -137,7 +137,7 @@ class PresetTests(TestCase):
         data = presets.capture(config)
         presets.validate(data)
         self.assertEqual(config, original)
-        self.assertEqual(data['order'], list(order.KEYS))
+        self.assertEqual(data['order'], [presets.IDS[key] for key in order.DEFAULT])
         self.assertCountEqual(data['enabled'], ['estate', 'mail'])
         self.assertEqual(data['options']['target'], '请选择副本')
         self.assertEqual(data['options']['budget'], 0)
@@ -154,7 +154,7 @@ class PresetTests(TestCase):
         second = presets.capture(other)
         self.assertEqual(second['options'], dict(group='潜质探索', target='燃烧实验',
                                                 budget=240, reserve=60, rate=2, timeout=900, report=False))
-        self.assertEqual(second['enabled'], ['mail', 'training', 'extra_bounty', 'extra_coffee'])
+        self.assertEqual(second['enabled'], ['extra_bounty', 'mail', 'training', 'extra_coffee'])
         for data in (second, first):
             original = deepcopy(config)
             updates = presets.changes(config, data, set(order.KEYS))

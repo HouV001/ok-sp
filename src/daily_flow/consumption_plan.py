@@ -58,7 +58,7 @@ RATE_OPTIONS = (SINGLE, DOUBLE, RATE_AUTO)
 
 # 实测面板：周本一次固定 60 精力；日常历练每场 30（双倍 60）。
 WEEKLY_COST = 60
-WEEKLY_MAX_COUNT = 3  # 本周可收取次数硬上限；两个周本填写的次数合计不得超过它
+WEEKLY_MAX_COUNT = weekly_review.WEEKLY_MAX_COUNT
 DAILY_UNIT = 30
 MAX_PLANNED_COUNT = 99
 MAX_DAILY_BUDGET = 9990

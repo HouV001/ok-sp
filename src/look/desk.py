@@ -1823,6 +1823,8 @@ class Desk(QWidget):
     def edited(self, source):
         """小窗和整页改的是同一份设置，改完把另一处也刷新。"""
         self.stage.stop()
+        if getattr(self.task, 'weekly_only', False) is True:
+            self.sub.put(summary(self.task), animate=False)
         self.save_plan()
         if self.board:
             self.arrange()
@@ -2134,6 +2136,8 @@ class Desk(QWidget):
         if task is None:
             return
         active = base.task_active(task) or bool(self.board and self.temporary)
+        if getattr(task, 'weekly_only', False) is True:
+            self.sub.put(summary(task), animate=False)
         if self.trigger:
             hint = assist_hint(task)
             self.sub.put(hint or summary(task), animate=False)
@@ -2209,7 +2213,8 @@ class Desk(QWidget):
         tasks = [*self.page.onetime_tasks, *self.page.trigger_tasks]
         tasks.extend(once for host in self.page.trigger_tasks if (once := registry.advanced_task(host)))
         busy = any(base.task_active(t) for t in tasks if not getattr(t, 'paused', False))
-        if busy and self.isVisible() and not self.window().isMinimized():
+        visible = self.isVisible() and not self.window().isMinimized()
+        if busy and visible:
             if not self.timer.isActive():
                 self.timer.start()
         else:
@@ -2301,7 +2306,10 @@ class Watcher(QObject):
         self.desk = desk
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.WindowStateChange and self.desk.isVisible():
+        # 清除本周缓存的原生对话框关闭时没有配置变更信号。
+        activated = event.type() == QEvent.WindowActivate and (
+            self.desk.daily or getattr(self.desk.task, 'weekly_only', False) is True)
+        if (activated or event.type() == QEvent.WindowStateChange) and self.desk.isVisible():
             self.desk.refresh()
         return False
 

@@ -5,6 +5,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.phone.server import text_of
 
@@ -61,7 +62,13 @@ class Runs:
                 self._look()
                 self._not_in()
         else:
-            self._ends[task] = task.start_time, str(message or '任务出错，停了下来。') if error else None
+            said = str(message or '任务出错，停了下来。') if error else None
+            # 通知停下以后才到，这时可能已经又跑起来了。还在跑的没有停，说的是上一次。
+            before = [started for one, started, *_ in list(self._ending) if one is task]
+            if before and (task.running or task.enabled):
+                self._ends[task, before[-1]] = said
+            elif not task.running:
+                self._ends[task, task.start_time] = said
 
     def failed(self, *reasons, state='bad'):
         """游戏没有打开，任务根本没跑起来。几句话之间的「｜」和「结论」里的一样，网页按它分行。"""
@@ -123,20 +130,22 @@ class Runs:
                 self._seen[task] = task.start_time
                 if type(task).__name__ != LAUNCHER:
                     frame = self._frame[2] if self._frame and self._frame[:2] == (task, task.start_time) else None
-                    self._ending.append((task, task.start_time, now, dict(task.info or {}), self._how(task), frame))
+                    # 再排队时 OK 会清空任务信息，又跑起来时报告也会换掉，所以先留一份。
+                    kept = SimpleNamespace(info=dict(task.info or {}), daily_report=getattr(task, 'daily_report', None), outcome=getattr(task, 'outcome', None))
+                    self._ending.append((task, task.start_time, now, kept, steps_of(task), frame))
         # 放在后面：排着的任务会马上接着跑，不能先盖掉上一个停下时的画面。
         if running is not None and (frame := picture.latest()[1]) is not None:
             self._frame = running, running.start_time, frame
         for one in list(self._ending):
-            task, started, ended, info, how, frame = one
-            if last or now - ended > SETTLES or task.enabled:
+            task, started, ended, kept, steps, frame = one
+            if last or now - ended > SETTLES:  # 又排了队也照样等，不然晚到的「已停止」就没记上
                 self._ending.remove(one)
-                # 再排队时 OK 会清空任务信息，所以结论用停下时记住的。已经又跑起来的，只用当时那一份。
-                self._add(str(task.name), started, ended, *(how if task.start_time != started else self._how(task, info)), frame)
-
-    def _how(self, task, info=None):
-        when, error = self._ends.get(task, (0, ''))
-        return *ending(task, '' if when != task.start_time else error, info), steps_of(task)
+                error = self._ends.pop((task, started), '')
+                if task.start_time == started:  # 还没有再跑，收尾时后写的也算
+                    state, text, steps = *ending(task, error, kept.info), steps_of(task)
+                else:
+                    state, text = ending(kept, error)
+                self._add(str(task.name), started, ended, state, text, steps, frame)
 
     # ---- 记录 ----
     def _add(self, name, started, ended, state, text, steps, frame):

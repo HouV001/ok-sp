@@ -124,6 +124,40 @@ class RunsTests(unittest.TestCase):
             self.assertEqual([text for _, _, text in self.said()], [HEADLINE], taken_out)
             self.stop(self.hotel)
 
+    def test_a_late_stop_belongs_to_the_run_that_stopped(self):
+        for again in ('queued', 'starting', 'running'):  # 停下以后马上又排队，「已停止」才到
+            self.runs = Runs(self.folder / again)
+            self.hotel.start_time = 0
+            self.runs.tick()
+            with self.subTest(again), patch('src.phone.runs.SETTLES', 60):
+                self.start(self.hotel, 10)
+                self.hotel.info, self.hotel.outcome = {'结论': HEADLINE}, None
+                self.stop(self.hotel)
+                self.runs.tick()
+                vars(self.hotel).update(enabled=True, info={})
+                if again != 'queued':
+                    vars(self.hotel).update(start_time=20, running=again == 'running', outcome=Failure('旅馆', '找门', Kind.FINISHED, '新的一次'))
+                self.runs.tick()
+                self.assertFalse(self.said())  # 排了队也要等通知
+                self.runs.told('Stopped', '希尔伯特旅馆')
+                with patch('src.phone.runs.SETTLES', -1):
+                    self.runs.tick()
+                first = ('希尔伯特旅馆', 'stopped', HEADLINE)
+                self.assertEqual(self.said(), [first])
+                self.start(self.hotel, 20)
+                self.hotel.outcome = None
+                self.stop(self.hotel)
+                with patch('src.phone.runs.SETTLES', -1):
+                    self.runs.tick()
+                self.assertEqual(self.said(), [('希尔伯特旅馆', 'done', '做完了。'), first])
+
+    def test_a_late_stop_is_not_put_on_a_new_run_when_the_old_one_is_gone(self):
+        self.start(self.hotel, 20)
+        self.runs.told('Stopped', '希尔伯特旅馆')  # 还在跑，说的不是这一次
+        self.stop(self.hotel)
+        self.runs.tick()
+        self.assertEqual(self.said(), [('希尔伯特旅馆', 'done', '做完了。')])
+
     def test_what_ended_before_it_was_switched_on_does_not_count(self):
         self.hotel.start_time = 5
         again = Runs(self.folder)

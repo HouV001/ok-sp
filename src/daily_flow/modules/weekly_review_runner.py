@@ -37,9 +37,12 @@ from src.daily_flow.modules import combat, training_combat_nav, weekly_review
 from src.daily_flow.modules import weekly_review_vision as _vision
 from src.daily_flow.modules.pc_ui import read_pc
 from src.daily_flow.modules.reward_ui import HOME, MENU
+from src.daily_flow.modules.training_nav import _ocr_training_tab
 from src.daily_flow.modules.training_run import wait_for_clock
 from src.daily_flow.modules.training_vision import _read
 from src.daily_flow.modules.weekly_review import DUNGEONS, WeeklyLedger, WeeklyView, read_weekly_view
+from src.daily_flow.reward_result import ClaimClick
+from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.modules.weekly_review_vision import (
     CLAIM_RESULT_BUTTON_REGION as CLAIM_RESULT_BUTTON_REGION,
     CLAIM_RESULT_TITLE_REGION as CLAIM_RESULT_TITLE_REGION,
@@ -365,12 +368,37 @@ def _selected_stage(task, frame):
     return found[0] if len(found) == 1 else None
 
 
-def _glow_point(frame):
-    return _vision.glow_point(frame, line=_glow_line)
+def _todo_training_tab(task, frame):
+    """确认当前在待办事项非历练页签，并返回唯一「历练」页签的点击坐标；否则返回 None。"""
+    shape = getattr(frame, 'shape', ())
+    if not hasattr(frame, 'astype') or len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3:
+        return None
+    features = getattr(getattr(task, 'executor', None), 'feature_set', None)
+    if features is not None:
+        def hit(name, x, y, r, b, threshold=.90):
+            return unique_hit(frame, features, Feature.auto(name, x, y, r, b), threshold)
+
+        if hit('roam', 290, 191, 497, 281):
+            point = hit('training_nav_tab', 547, 200, 775, 276)
+            if (point and hit('foot', 215, 732, 352, 880)
+                    and frame[225:255, 251:295, :3].mean() > 135
+                    and frame[225:255, 540:600, :3].mean() < 55):
+                return point
+    return _ocr_training_tab(frame, task)
+
+
+def _glow_point(frame, *, hsv=None):
+    return _vision.glow_point(frame, line=_glow_line, hsv=hsv)
+
+
+_DEFAULT_GLOW_POINT = _glow_point
 
 
 def _current_glow(frame):
-    return _vision.current_glow(frame, point=_glow_point, line=_glow_line, far=_far_glow)
+    point = (_vision.glow_point
+             if (_glow_point is _DEFAULT_GLOW_POINT and _glow_line is _vision.glow_line)
+             else _glow_point)
+    return _vision.current_glow(frame, point=point, line=_glow_line, far=_far_glow)
 
 
 def _recovery_target(frame):
@@ -383,6 +411,10 @@ def _claim_detail_energy(task, frame):
 
 def _claim_panel(task, frame):
     return _vision.claim_panel(task, frame, read=_read, visual_state=_claim_visual_state)
+
+
+def _claim_panel_visible(task, frame):
+    return _vision.claim_panel_visible(task, frame, read=_read, visual_state=_claim_visual_state)
 
 
 def _claim_exhausted_notice(task, frame):
@@ -443,6 +475,48 @@ def _weekly_owner(task, native, capture, ledger) -> str:
     return f'{client}:{mark}' if mark else ''
 
 
+def current_weekly_owner(task, lease, gateway, ledger) -> str:
+    """只读复核当前绑定客户端与两帧一致的 UID，返回 'client:mark'，无法确认时返回 ''。"""
+    interaction = getattr(getattr(task, 'executor', None), 'interaction', None)
+    foreground = getattr(interaction, 'foreground_input', None)
+    if not callable(foreground):
+        return ''
+    lease.assert_valid()
+    gateway.journal.assert_clear()
+    if gateway.expired():
+        raise RuntimeError('本轮总超时已到，未核对周本账号')
+    native = foreground()
+    gate = FrameGate()
+    deadline = monotonic() + RECHECK_SECONDS
+    try:
+        def guard():
+            lease.assert_valid()
+            check_task_runtime(task)
+            check_key_runtime(task)
+            gateway.journal.assert_clear()
+            native.check()
+            if monotonic() >= deadline or gateway.expired():
+                raise RuntimeError('核对周本账号超时')
+            if (not supported_size(native.size)
+                    or task.executor.method.hwnd_window is not native.hwnd_window
+                    or native.hwnd_window.hwnd != native.target):
+                raise RuntimeError('核对周本账号期间窗口或客户区变化')
+
+        def capture():
+            guard()
+            frame = read_frame(gate, task, native, guard)
+            if frame.shape[:2] != (1080, 1920):
+                raise RuntimeError('周本流程只验证了 1920x1080 客户区')
+            guard()
+            return frame
+
+        return _weekly_owner(task, native, capture, ledger)
+    finally:
+        monitors = getattr(getattr(native, 'hwnd_window', None), 'visible_monitors', None)
+        if monitors is not None and native in monitors:
+            monitors.remove(native)
+
+
 class WeeklyReviewModule:
     """在 DailyTraining 之前检查并进入一次周本；失败/未确认时由编排器硬停。
 
@@ -470,6 +544,7 @@ class WeeklyReviewModule:
         self.claim_authorizer = None
         self.plan_count = None
         self.run_progress: tuple[str, dict[str, int]] | None = None
+        self.expected_remaining: int | None = None
         self.remaining_after = None
         self.dungeon_claims = 0
 
@@ -1159,16 +1234,25 @@ class WeeklyReviewModule:
                 return stop(ModuleStatus.UNCERTAIN,
                             '没能确认剩余的共享精力额度，'
                             '未点击确认，本轮不再领奖。')
+        click = ClaimClick()
         try:
             guard_inflight()
-            native.click_client('weekly_claim_confirm', CLAIM_POINT, guard_inflight)
-        except Exception:
+            click.send(native, 'weekly_claim_confirm', CLAIM_POINT, guard_inflight)
+        except Exception as error:
+            if click.withdraw(gateway.journal, token, shared):
+                if type(error).__name__ in ('TaskDisabledException', 'FinishedException'):
+                    raise
+                return stop(
+                    ModuleStatus.UNCONFIRMED,
+                    f'领奖面板已确认，但点击「领取奖励」前中断（{error}）；'
+                    '未发出点击，已撤回回执与预算占用，未扣费。',
+                )
             gateway.journal.mark_uncertain(
                 token, '周本领奖确认点击结果未明；不重试，请核对精力是否扣减与本周可收取奖励次数')
             raise
 
         # ---- 8.8 面板消失后识别结算页；仍不落账本、不按 Esc ----
-        gone = _wait_for(task, lambda: _claim_panel(task, capture_inflight()) is None,
+        gone = _wait_for(task, lambda: not _claim_panel_visible(task, capture_inflight()),
                          lambda value: value is True, limit=CLAIM_CLOSE_FRAMES)
         if gone is not True:
             gateway.journal.mark_uncertain(
@@ -1547,13 +1631,42 @@ class WeeklyReviewModule:
             sent_input[0] = True
             guard()
             native.send_key('f2', down_time=.06)
-            # 游戏重启后待办事项会回到默认的「城中漫游」页签，而重案回顾只在「历练」页签。
-            # 该页签点击是幂等的：已在历练时再点一次也只是保持当前页签。
-            task.sleep(.45)
-            guard()
-            native.click_client('weekly_training_tab', TODO_TAB_POINT, guard)
-            task.sleep(.2)
-            state = wait_state(lambda value: value in (TODO, CARDS))
+            # 游戏重启后待办事项可能停在「城中漫游」等其他页签；先确认已在待办页并
+            # 识别到唯一「历练」页签才点击切页，避免 F2 被吞或加载慢时盲点原页面。
+            tab_point = None
+
+            def todo_landing():
+                nonlocal tab_point
+                frame = capture()
+                page = classify(frame)[0]
+                if page in (TODO, CARDS):
+                    tab_point = None
+                    return page
+                if page in (WORLD, MENU_PAGE):
+                    tab_point = None
+                    return UNKNOWN
+                point = _todo_training_tab(task, frame)
+                if point is not None:
+                    if tab_point is not None and max(abs(a - b) for a, b in zip(tab_point, point)) > 4:
+                        tab_point = point
+                        return UNKNOWN
+                    tab_point = point
+                    return 'todo_tab'
+                tab_point = None
+                return UNKNOWN
+
+            state = _wait_for(task, todo_landing, lambda value: value in (TODO, CARDS, 'todo_tab'))
+            if state == 'todo_tab':
+                clicked_tab = tab_point
+
+                def tab_guard():
+                    guard()
+                    if not _still(task, todo_landing, 'todo_tab'):
+                        raise RuntimeError('点击「历练」页签前未确认待办事项页签')
+
+                guard()
+                native.click_client('weekly_training_tab', clicked_tab, tab_guard)
+                state = wait_state(lambda value: value in (TODO, CARDS))
             if state is None:
                 return give_up('按 F2 后未确认待办事项中的「重案回顾」入口，已停止（未继续点击）。')
             if state == TODO:
@@ -1616,6 +1729,14 @@ class WeeklyReviewModule:
             observed_at = weekly_review.local_now()
 
             self.remaining_after = view.remaining
+            if self.expected_remaining is not None and view.remaining != self.expected_remaining:
+                home = escape_to_world()
+                return self._result(
+                    ModuleStatus.NOT_AUTHORIZED if home else ModuleStatus.NOT_RETURNED,
+                    f'周本恢复后详情页剩余次数为 {view.remaining}/{view.limit}，与上一场领奖后记录的 '
+                    f'{self.expected_remaining}/{view.limit} 不一致，已暂停（未沿用旧进度）。',
+                    home=home,
+                )
             try:
                 counts = ledger.observe(view, now=observed_at, run_progress=self.run_progress)
             except (OSError, ValueError) as error:
@@ -1653,6 +1774,40 @@ class WeeklyReviewModule:
                     return give_up(f'点击周本阶段「{stage}」后未确认右上标题切换到该阶段，未点击进入，已停止。')
                 if not _still(task, lambda: _selected_stage(task, capture()), stage):
                     return give_up(f'进入历练前复核周本阶段「{stage}」失败，未点击进入，已停止。')
+
+            # ---- 5c. 共享精力预算开启时，入场前复读详情页余额并检查预留，避免白打一场 ----
+            shared = reward_budget.shared_resource(task, 'energy')
+            if shared is not None:
+                def detail_budget_state():
+                    before = recoveries()
+                    frame = capture()
+                    if before != recoveries() or gate.resumed:
+                        return None
+                    if read_weekly_view(task, frame) != view:
+                        return None
+                    energy = _claim_detail_energy(task, frame)
+                    if energy is None:
+                        return None
+                    reason = shared.exhausted(CLAIM_COST, balance=energy.amount)
+                    return ('stop', reason) if reason else ('ok', '')
+
+                first_state = detail_budget_state()
+                if first_state is not None and first_state[0] == 'stop':
+                    # 首次读到余额不足预留时，必须由同一恢复代次连续两帧明确复核：
+                    # 仍不足则正常跳过；明确充足才放行；未知或重连代次变化绝不错误推进。
+                    confirmed = _wait_for(
+                        task,
+                        detail_budget_state,
+                        lambda item: item is not None,
+                        limit=6,
+                    )
+                    if confirmed is None:
+                        return give_up('入场前复核详情页精力余额未确认（画面读数缺失或连接恢复），未进入战斗，已停止。')
+                    if confirmed[0] == 'stop':
+                        note = f'共享精力预算不允许领奖（{confirmed[1]}），未进入战斗，'
+                        if not escape_to_world():
+                            return self._not_back(ModuleStatus.NOT_RETURNED, note + '未确认回到大世界。')
+                        return self._result(ModuleStatus.SKIPPED_NO_WORK, note + '已回到大世界。', home=True)
 
             # ---- 6. 进入前复核详情，再「进入历练」→ 确认搭档编队页 ----
             def enterable():

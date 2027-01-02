@@ -112,6 +112,44 @@ class ExtraTests(unittest.TestCase):
         self.assertEqual(self.report.overall_status, 'uncertain')
         self.assertTrue('没看清结果，本轮跳过' in self.rows()[HOTEL])
 
+    def test_hotel_defeat_or_abort_is_not_marked_completed(self):
+        for reason in extras.HOTEL_UNFINISHED:
+            with self.subTest(reason=reason):
+                self.setUp()
+                daily = self.daily(**{HOTEL: ending(Kind.FINISHED, reason)})
+                self.assertTrue(extras.run(daily, self.report, [HOTEL]))
+                hotel_result = next(m for m in self.report.modules if m.module_id == extras.IDS[HOTEL])
+                self.assertIs(hotel_result.status, ModuleStatus.FAILED)
+                self.assertEqual(self.leaves, [True, True])
+                self.assertEqual(self.report.overall_status, 'partial')
+
+    def test_hotel_defeat_or_abort_does_not_stop_the_tasks_after_it(self):
+        for reason in extras.HOTEL_UNFINISHED:
+            with self.subTest(reason=reason):
+                self.setUp()
+                daily = self.daily(**{HOTEL: ending(Kind.FINISHED, '未找到宝箱，继续走门。' + reason), BOUNTY: ending(Kind.FINISHED, '做完了')})
+                self.assertTrue(extras.run(daily, self.report, [HOTEL, BOUNTY]))
+                status = {m.module_id: m.status for m in self.report.modules}
+                self.assertIs(status[extras.IDS[HOTEL]], ModuleStatus.FAILED)
+                self.assertIs(status[extras.IDS[BOUNTY]], ModuleStatus.COMPLETED)
+                self.assertEqual(self.leaves, [True, True, True])   # 离开结算页后才接着做
+
+    @unittest.skipUnless(HAS_OK, '需要 OK 和 numpy')
+    def test_hotel_defeat_with_extra_words_in_front_is_not_marked_completed(self):
+        # 停止说明会在原因前面补一句宝箱没找到，多轮时原文前面还有「第几轮中止」。
+        from src.daily_flow import stop_outcome
+        for reason in extras.HOTEL_UNFINISHED:
+            for chest in ('', '未找到宝箱，继续走门', '未找到宝箱，继续退房'):
+                for lap in ('', '第 2/3 轮中止：'):
+                    with self.subTest(reason=reason, chest=chest, lap=lap):
+                        ended = stop_outcome.hotel_result('希尔伯特旅馆', lap + reason, {'旅馆奖励': chest},
+                                                          stop_outcome.Run())
+                        self.assertIs(ended.kind, Kind.FINISHED)
+                        found, onward = extras.run_one(self.daily(**{HOTEL: ended}), HOTEL)
+                        self.assertIs(found.status, ModuleStatus.FAILED)
+                        self.assertTrue(onward)
+                        self.assertIn(reason, found.note)
+
     def test_stops_when_the_world_is_not_reached(self):
         self.away = 2
         self.assertFalse(extras.run(self.daily(), self.report, [HOTEL, VINE, BOUNTY]))

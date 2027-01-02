@@ -48,7 +48,7 @@ class ExtraTests(unittest.TestCase):
         self.report = DailyReport.create().finish('completed')
         self.report.modules.append(ModuleResult('mail', ModuleStatus.COMPLETED, '邮件', EvidenceLevel.LIVE_VERIFIED))
 
-    def go_home(self, _daily, leave=True):
+    def go_home(self, _daily, leave=True, *, skip_coffee=False):
         self.log.append('回大世界')
         self.leaves.append(leave)
         if self.away:
@@ -90,6 +90,22 @@ class ExtraTests(unittest.TestCase):
         self.assertIn('行程不足', rows[COFFEE])
         self.assertEqual((rows[VINE], self.report.overall_status), ('已完成：原因', 'partial'))
         self.assertEqual(self.leaves, [True, False, False, True])       # 没有正常结束的，停在结算页就留给用户
+
+    def test_only_just_finished_coffee_can_skip_the_first_clear_screen(self):
+        """本轮见过制作画面，并且正常结束或设了不领奖，才在首通页点「跳过」。没开始过、结果没看清的不点。"""
+        for played_now, claims, kind, skips in (
+                (True, False, Kind.FINISHED, True), (True, True, Kind.FINISHED, True), (True, False, Kind.STOPPED, True),
+                (True, True, Kind.STOPPED, False),
+                (False, False, Kind.FINISHED, False), (False, False, Kind.NOT_RUN, False), (False, False, Kind.STOPPED, False),
+                (True, False, Kind.UNCLEAR, None)):
+            def played(task, played_now=played_now, kind=kind):
+                task.coffee_played, task.outcome = played_now, ending(kind)
+            daily = self.daily(**{COFFEE: played})
+            self.tasks[COFFEE].will_claim = claims
+            with self.subTest(played_now=played_now, claims=claims, kind=kind), patch.object(extras, 'go_home') as back:
+                extras.run(daily, self.report, [COFFEE, HOTEL])
+                self.assertEqual([c.kwargs.get('skip_coffee', False) for c in back.call_args_list],
+                                 [False] if skips is None else [False, skips, False])
 
     def test_everything_after_a_real_stop_is_left_alone(self):
         def manual(task):

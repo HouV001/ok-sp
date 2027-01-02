@@ -158,7 +158,9 @@ CLAIM_RESULT_CONFIRM_POINT = (960, 990)
 
 WORLD, MENU_PAGE, TODO, CARDS, DETAIL, FORMATION, UNKNOWN = (
     'world', 'menu', 'todo', 'cards', 'detail', 'formation', 'unknown')
+SETTINGS = 'settings'       # 检查简化模式时停着的设置页，由检查那一步自己认
 ESC_NEXT = {
+    FORMATION: (DETAIL, CARDS, TODO, WORLD, MENU_PAGE),
     DETAIL: (CARDS, TODO, WORLD, MENU_PAGE),
     CARDS: (TODO, WORLD, MENU_PAGE),
     TODO: (WORLD, MENU_PAGE),
@@ -170,6 +172,7 @@ CANCEL_POINT = (788, 640)   # 进场前的提示上的「取消」
 WAIT_FRAMES = 40
 CANCEL_LOOKS = 25            # 点「取消」后看这么多张（至少 2 秒多）还是原来的提示，才当作没点上
 START_FRAMES = 30
+OWNER_LOOKS = 6             # 读账号最多看几张，要连着两张一致
 CARD_TARGET_FRAMES = 6       # 已在重案回顾卡片页时，确认目标副本卡片可见（防切页动画单帧漏读第二张卡）
 RECHECK_FRAMES = 20          # 点之前那一眼对不上时，最多再看几张
 RECHECK_SECONDS = 2.5        # 领奖面板还没显示全，或点之前对不上时，最多再看这么久
@@ -461,22 +464,26 @@ def _claim_result_visible(task, frame):
 
 
 def _weekly_owner(task, native, capture, ledger) -> str:
-    """只使用绑定客户端和两张新画面一致的 UID，不读取历史抽卡账号。"""
+    """只使用绑定客户端和连着两张新画面一致的 UID，不读取历史抽卡账号。刚切页时偶尔读不到，再看几张。"""
     client = client_edition(getattr(getattr(native, 'identity', None), 'path', None))
     if not client:
         return ''
     first = None
-    for _ in range(2):
+    for _ in range(OWNER_LOOKS):
         frame = capture()
         try:
             number = ocr.uid(frame, task)
         except (AttributeError, TypeError, ValueError, IndexError, OSError):
             return ''
-        if not isinstance(number, str) or not re.fullmatch('[0-9]{6,24}', number) or (first and first != number):
-            return ''
+        if not isinstance(number, str) or not re.fullmatch('[0-9]{6,24}', number):
+            first = None
+            task.sleep(.1)
+            continue
+        if first is not None:
+            mark = account_mark(ledger, first, create=True) if first == number else None
+            return f'{client}:{mark}' if mark else ''
         first = number
-    mark = account_mark(ledger, first, create=True)
-    return f'{client}:{mark}' if mark else ''
+    return ''
 
 
 def current_weekly_owner(task, lease, gateway, ledger) -> str:
@@ -551,6 +558,8 @@ class WeeklyReviewModule:
         self.expected_remaining: int | None = None
         self.remaining_after = None
         self.dungeon_claims = 0
+        # 开打前失焦时，本轮自己打开过的页面。恢复后重进只从这几页退回去；首次启动为空，只认大世界和主菜单。
+        self.opened = ()
 
     def _authorize_claim(self, task, claim_allowed):
         """返回 (是否允许, 原因, 是否动态入口授权)。"""
@@ -1458,6 +1467,7 @@ class WeeklyReviewModule:
 
     def run(self, task, lease, gateway, *, keep_menu=False):
         self.halt_on_failure = True
+        opened, self.opened = set(self.opened), ()
         config = getattr(task, 'config', None) or {}
         dungeon = self.dungeon if self.dungeon is not None else config.get(DUNGEON_KEY, DUNGEONS[0])
         stage = config.get(STAGE_KEY, STAGE)
@@ -1494,7 +1504,7 @@ class WeeklyReviewModule:
         gate = FrameGate()
         loader = Loading(task, monotonic)       # 领完奖读盘时，下面的时限跟着停
         deadline = loader.now() + DEADLINE_SECONDS
-        sent_input = [False]  # prepare_daily 也可能发输入：调用过就当作已发输入
+        start = ClaimClick()    # 「开始战斗」可能已经按下去没有。按下之前失焦都算没开打
         actions = 0  # 点击「开始战斗」成功后改为 1
         task._training_gateway = gateway
         try:
@@ -1543,7 +1553,7 @@ class WeeklyReviewModule:
                 连着两张认出同一页才按键。刚切过来时游戏会吞按键：过一会儿还停在这一页就补按。
                 认不出或不在预期内的页面只看不按；任何异常都会向上抛出。
                 """
-                allowed = None  # 首次 Esc 前，接受任何能识别的可回退页面（由调用方确认已在详情页）
+                allowed = {MENU_PAGE, *opened}      # 第一下只在主菜单和本轮打开过的页面按
                 previous = _MISSING
                 pressed, again, retry_at, looks = None, ESC_AGAIN, 0., WAIT_FRAMES
                 while looks:
@@ -1556,7 +1566,7 @@ class WeeklyReviewModule:
                         previous = WORLD
                         task.sleep(.1)
                         continue
-                    expected = state in ESC_NEXT and (allowed is None or state in allowed)
+                    expected = state in ESC_NEXT and state in allowed
                     stuck = state == pressed and again > 0
                     if (not gate.resumed and state == previous
                             and (expected or stuck and loader.now() >= retry_at)):
@@ -1582,34 +1592,34 @@ class WeeklyReviewModule:
                 self.halt_on_failure = False
                 return self._result(ModuleStatus.FAILED, note.rstrip('。') + '；已退回大世界，没有消耗精力和次数。', home=True)
 
-            # ---- 1. 确认起点：只接受大世界；在主菜单时先按 Esc 回大世界 ----
-            state = wait_state(lambda value: value in (WORLD, MENU_PAGE), limit=START_FRAMES)
-            if state is None:
-                return self._result(ModuleStatus.FAILED,
-                                    '周本只支持从大世界（或主菜单）开始：未确认起点，未发送输入。',
-                                    home=False)
-            if state == MENU_PAGE:
-                sent_input[0] = True
-                if not escape_to_world():
-                    return self._not_back(ModuleStatus.FAILED, '主菜单按 Esc 后未确认回到大世界，已停止。')
-
-            ledger.owner = _weekly_owner(task, native, capture, ledger)
-            task._weekly_owner = ledger.owner
+            # ---- 1. 确认起点：只接受大世界；在主菜单，或失焦恢复后停在本轮打开过的页面时，先按 Esc 回大世界 ----
+            simple = getattr(task, '_daily_simple_confirmed', False)
+            if simple or SETTINGS not in opened:    # 检查简化模式时失焦的，直接接着检查，第 2 步自己认大世界、主菜单和设置页
+                state = wait_state(lambda value: value in (WORLD, MENU_PAGE) or value in opened, limit=START_FRAMES)
+                if state is None:
+                    return self._result(ModuleStatus.FAILED,
+                                        '周本只支持从大世界（或主菜单）开始：未确认起点，未发送输入。',
+                                        home=False)
+                if state != WORLD and not escape_to_world():
+                    return self._not_back(ModuleStatus.FAILED, '按 Esc 后未确认回到大世界，已停止。')
+            opened.clear()
 
             # ---- 2. 简化模式：与历练相同的确认步骤；未确认时不进入周本 ----
-            simple = getattr(task, '_daily_simple_confirmed', False)
             prepared = False
             if not simple and battle_mode.available():
                 prepare = getattr(task, 'prepare_daily', None)
                 if not callable(prepare):
                     return self._result(ModuleStatus.NOT_AUTHORIZED,
                                         '缺少简化模式准备入口，未执行周本。', home=True)
-                sent_input[0] = True
                 prep_error = None
+                opened.add(SETTINGS)
                 try:
                     prepare(lease, gateway.journal)
                 except RuntimeError as error:
+                    if INTERRUPTIONS.resumable() and not gateway.journal.has_pending():
+                        raise           # 失焦和后面几步一样处理
                     prep_error = str(error)
+                opened.clear()
                 if prep_error is not None:
                     if gateway.journal.has_pending():
                         return self._result(ModuleStatus.UNCERTAIN,
@@ -1635,8 +1645,11 @@ class WeeklyReviewModule:
                                     '未确认简化模式（缺少设置模板或未确认切换），未进入周本、未发送周本导航输入。',
                                     home=True)
 
+            ledger.owner = _weekly_owner(task, native, capture, ledger)     # 已经回到大世界，这里读得到 UID
+            task._weekly_owner = ledger.owner
+
             # ---- 3. F2 → 待办事项（历练页签）中的「重案回顾」入口 ----
-            sent_input[0] = True
+            opened.update((TODO, CARDS))
             guard()
             native.send_key('f2', down_time=.06)
             # 游戏重启后待办事项可能停在「城中漫游」等其他页签；先确认已在待办页并
@@ -1725,6 +1738,7 @@ class WeeklyReviewModule:
                     raise RuntimeError(f'点击副本卡片「{dungeon}」前未确认目标副本卡片')
 
             guard()
+            opened.add(DETAIL)
             native.click_client('weekly_card', CARD_POINTS[dungeon], card_guard)
             view = _wait_for(task, lambda: read_weekly_view(task, capture()),
                              lambda value: isinstance(value, WeeklyView), limit=WAIT_FRAMES)
@@ -1827,6 +1841,7 @@ class WeeklyReviewModule:
             if not _still(task, enterable, True):
                 return give_up('进入历练前复核失败（按钮文字或次数读数变化），未点击进入，已停止。')
             guard()
+            opened.add(FORMATION)
             native.click_client('weekly_enter', ENTER_POINT, guard)
 
             def entry_page(accept, limit=WAIT_FRAMES):
@@ -1865,7 +1880,7 @@ class WeeklyReviewModule:
                                     home=False)
             player = WeeklyPlayer(task, frame)
             guard()
-            native.click_client('weekly_start_battle', START_POINT, guard)
+            start.send(native, 'weekly_start_battle', START_POINT, guard)
             actions = 1
             outcome = combat.run_combat(task, native, lease, gateway.journal, player=player,
                                         wait_reason=wait_for_clock, resume_wait=12,
@@ -1896,10 +1911,14 @@ class WeeklyReviewModule:
                 return self._result(ModuleStatus.UNCERTAIN,
                                     f'已点击「开始战斗」：{reason}；结果不明，未再发送输入，需人工核对。',
                                     home=False, actions=actions)
-            if sent_input[0] and INTERRUPTIONS.resumable():
-                return self._result(ModuleStatus.UNCERTAIN,
-                                    f'周本流程被弹窗或失焦打断，未确认执行到哪一步：{error}；'
-                                    '不自动重试，需人工核对。', home=False)
+            if INTERRUPTIONS.resumable():
+                if start.possible:
+                    return self._result(ModuleStatus.UNCERTAIN,
+                                        f'点击「开始战斗」时被弹窗或失焦打断，未确认有没有开打：{error}；'
+                                        '不自动重试，需人工核对。', home=False)
+                # 还没开打：编排器等窗口恢复后会重进，从停着的那一页退回大世界再走一遍。
+                self.opened = tuple(opened)
+                reason = reason.rstrip('。') + '；这一场还没开打，没有消耗精力和次数'
             return self._result(ModuleStatus.FAILED, reason, home=False)
         finally:
             task._training_gateway = None

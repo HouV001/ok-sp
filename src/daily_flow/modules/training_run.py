@@ -64,6 +64,10 @@ NEAR_AIM_DIVISOR = 2        # 对准转向的起始除数（small 转幅的一�
 NEAR_JUMP_M = 3             # 相邻确认之间距离变化超过此值，视为读数跳变
 NEAR_REACQUIRE = (180, 140) # 同一目标须在上次确认位置附近（横、纵像素）
 NEAR_HANDOFF_CAP = 4        # 同一场近点交回转向的次数
+SPRINTS = 3                 # 同一场最多冲刺几次。途中漏看星芒会提前松键，停在离奖励几米处
+STILL_WALKING = 10          # 松键后连着这么多帧都能走动，才说明刚才的 F 没有打开领奖窗口
+APPROACH_SECONDS = 60.      # 从第一次对中算起的绝对截止点。补走时的转向、冲刺和按 F 都不能超过它
+OUT_OF_REACH = 4            # 离奖励至少这么多米才补走。#1013 实测 4 米处按 F 没有反应，更近时说不准
 UNCLEAR_STOPS = 3           # 转动找星芒时，最多几次因画面认不出而停转再看
 UNCLEAR_LOOKS = 8           # 停转后最多看几张，要连续两张看清才继续
 AIM_FINE_DISTANCE = 260.0  # 星芒离中线这么近时改走末段慢速，避免一次识别延迟冲过中线
@@ -2182,17 +2186,22 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
     reward = True
     reward_routes = {'reward_walk','reward_adjacent','reward_prompt',*TURNS}
     search_missed = False
+    short_sprints = 0
+    approach_started = None
 
     def star_reward(initial):
         """一键日常战后：认领奖点、只用既有 training_turn 对中、一次长按冲刺。
+
+        冲刺途中跟丢星芒而提前松键，松键后一直能走动、星芒又看得见时，再对中冲刺，次数和总时长有限。
 
         只允许用实际认出的蓝白领奖点对中。宝箱图标只用于白光未入画时的单向引路，
         绝不能替代领奖点作为对中坐标，也不能触发冲刺或按 F。
         不发送右键拖动，不改独立历练入口。所有实际领奖仍由外层原有精力
         读数、ActionPlan、回执与结果核验完成。
         """
-        nonlocal search_missed
+        nonlocal search_missed, short_sprints, approach_started
         from time import monotonic as clock
+        approach_started = clock() if approach_started is None else approach_started
         center_tol = 24        # 1920宽客户区中线±24px（约1.25%）；不在容差内绝不接近或连点F
         turn_cap = 20          # 每次转向后都重新观察领奖点；不对同一帧重复发键
         walk_seconds = 6.0     # 驱动单次物理长按上限；中途弹窗压暗只提前松开，不拆段
@@ -2207,6 +2216,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         guide_sweeps = 0
         # 搜索与对中共用同一个总截止时间，不因找到/丢失星芒重新续期。
         guide_deadline = clock() + STAR_SECONDS
+        if short_sprints:
+            guide_deadline = min(guide_deadline, approach_started + APPROACH_SECONDS)
         guide_direction = None
         crossings = 0
         unclear = 0
@@ -2597,6 +2608,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         taps = [0]
         next_f = [0.0]
         stopped = [None]
+        lost = [False]          # 因为没看到星芒或偏离才松键，不是因为看到了领奖提示或窗口
 
         def should_release(*, recheck=True):
             # 守卫或取帧异常沿调用栈上交，交由驱动的 finally 松键，不能吞掉停止信号。
@@ -2612,14 +2624,14 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 stopped[0] = '新帧确认单倍/双倍面板已出现'
                 return True
             if star is None:
-                stopped[0] = '新帧未见领奖星芒'
+                stopped[0], lost[0] = '新帧未见领奖星芒', True
                 return True
             if abs(star[0] - 960) > walk_tol:
                 # 近距离星芒可能短暂跳动。小幅越界时立即复读一次，中间不按 F。
                 if recheck and abs(star[0] - 960) <= 2 * walk_tol:
                     check_budget()
                     return should_release(recheck=False)
-                stopped[0] = f'星芒已偏离中线（x={star[0]:.0f}，允许 ±{walk_tol:.0f}px）'
+                stopped[0], lost[0] = f'星芒已偏离中线（x={star[0]:.0f}，允许 ±{walk_tol:.0f}px）', True
                 return True
             return False
 
@@ -2640,6 +2652,12 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 return False
             return should_release()
 
+        if short_sprints:
+            check_budget()
+            walk_seconds = min(walk_seconds, guide_deadline - clock())
+            if walk_seconds < 1.:
+                raise hard_stop(f'重新接近奖励超过 {APPROACH_SECONDS:.0f} 秒，停止移动，未领取')
+        epoch = recoveries()    # 按键之前取：F 发出后到松键前断过线，也说不准它有没有生效
         walk_started = clock()
         walk_deadline = monotonic() + walk_seconds
         native.activity_keys(('w', 'shift'), walk_seconds, check_budget,
@@ -2649,6 +2667,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         task.info_set('历练星芒', f'冲刺一段已释放：{walked:.2f} 秒，连点 F {taps[0]} 次，{released}')
         until = clock() + 8.0
         last = None
+        walking = 0
         # 放开按键后只观察，既限制墙钟时间也限制采样次数。
         for index in range(PANEL_FRAMES):
             if clock() >= until:
@@ -2662,6 +2681,15 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 return seen
             if seen.page == 'reward_prompt':
                 return seen
+            if seen.page not in field_pages or not seen.reward_star_checked or epoch != recoveries():
+                lost[0] = False     # 中间有过认不出的画面，说不准 F 有没有生效，只继续看
+            walking += 1
+            if (lost[0] and walking >= STILL_WALKING and seen.reward_star and short_sprints < SPRINTS-1
+                    and seen.reward_distance is not None and seen.reward_distance >= OUT_OF_REACH
+                    and clock()-approach_started < APPROACH_SECONDS):
+                short_sprints += 1
+                task.info_set('历练星芒', f'提前松键后仍可走动，重新对准再接近（第 {short_sprints+1} 次）')
+                return star_reward(seen)
             if index < PANEL_FRAMES-1:
                 task.sleep(.15)
         if last in ('reward_walk', 'reward_adjacent'):

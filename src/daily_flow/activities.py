@@ -1015,8 +1015,20 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
             journal.assert_clear()
             try:
                 guard()
+                if state.get('retry') and hasattr(player, 'confirm_escape_retry'):
+                    probe = recheck()
+                    if not player.confirm_escape_retry(probe, task, matcher(probe)):
+                        previous = None
+                        continue
+                    guard()
                 native.send_reward_esc(lambda: guard(holding=True))
+            except Reconnected:
+                if hasattr(player, 'escape_interrupted'):
+                    player.escape_interrupted()
+                continue
             except WindowTemporarilyBlocked as blocked:
+                if hasattr(player, 'escape_interrupted'):
+                    player.escape_interrupted()
                 if stop := pause_window(blocked):
                     return stop
                 continue

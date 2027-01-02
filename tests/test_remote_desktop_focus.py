@@ -102,3 +102,86 @@ class RemoteDesktopFocusTests(unittest.TestCase):
             pid.return_value = (1, os.getpid() + 1)
             self.assertTrue(live._reclaim_foreground())
             focus.assert_called_once_with(100)
+
+    def test_remote_initial_foreground_never_steals_from_assistant_for_live_assist(self):
+        app = self.app()
+        live = object.__new__(estate_live.LiveInput)
+        live.hwnd_window = app.device_manager.hwnd_window
+        live.target = 100
+        live._check_binding = Mock()
+        app.device_manager.executor.current_task = SimpleNamespace(live_assist=True)
+        with patch.object(estate_live.win32gui, 'GetForegroundWindow', return_value=200) as foreground, \
+                patch.object(estate_live.win32process, 'GetWindowThreadProcessId', return_value=(1, os.getpid())), \
+                patch.object(estate_live.win32gui, 'SetForegroundWindow') as set_fg, \
+                patch('src.game_start.focus_window') as focus:
+            with self.assertRaisesRegex(RuntimeError, '不在前台'):
+                live._wait_initial_foreground()
+            foreground.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, '不在前台'):
+                live._wait_initial_foreground()
+            set_fg.assert_not_called()
+            focus.assert_not_called()
+        # 普通一次性任务从助手界面启动时仍允许切到游戏前台。
+        app.device_manager.executor.current_task = SimpleNamespace(live_assist=False)
+        state = {'fg': 200}
+
+        def set_fg_ok(hwnd):
+            state['fg'] = hwnd
+
+        with patch.object(estate_live.win32gui, 'GetForegroundWindow', side_effect=lambda: state['fg']), \
+                patch.object(estate_live.win32process, 'GetWindowThreadProcessId', return_value=(1, os.getpid())), \
+                patch.object(estate_live.win32gui, 'SetForegroundWindow', side_effect=set_fg_ok) as set_fg:
+            live._wait_initial_foreground()
+            set_fg.assert_called_once_with(100)
+
+    def test_remote_assist_blocks_focus_loss_between_lease_on_run_and_legacy_bind(self):
+        from src.tasks import AssistTask
+
+        class DummyAssist(AssistTask.Assist):
+            def __init__(self, executor):
+                self._executor = executor
+                self.info = {}
+                self.engaged = 0
+
+            executor = property(lambda self: self._executor)
+            picture = seen = lambda self, *_: True
+
+            def info_set(self, key, value):
+                self.info[key] = value
+
+            def engage(self, native, lease):
+                self.engaged += 1
+                return '完'
+
+        app = self.app()
+        dm = app.device_manager
+        dm.hwnd_window.hwnd = 100
+        state = {'fg': 100}
+        legacy_calls = []
+
+        def legacy_foreground():
+            legacy_calls.append(1)
+            return SimpleNamespace(hwnd_window=SimpleNamespace(visible_monitors=[]))
+
+        def switch_to_assistant_on_run():
+            state['fg'] = 200
+
+        executor = SimpleNamespace(
+            method=SimpleNamespace(hwnd_window=dm.hwnd_window),
+            interaction=SimpleNamespace(on_run=switch_to_assistant_on_run, foreground_input=legacy_foreground),
+            pause=Mock(),
+        )
+        task = DummyAssist(executor)
+        with patch.object(AssistTask, 'player_idle', return_value=5), \
+                patch.object(AssistTask, 'f10_down', return_value=False), \
+                patch('win32gui.GetForegroundWindow', side_effect=lambda: state['fg']), \
+                patch('win32gui.SetForegroundWindow') as set_fg:
+            self.assertEqual((task.run(), task.run()), (False, False))
+            self.assertEqual((legacy_calls, task.engaged), ([], 0))
+            # 即使一直停在前台，远程桌面下也不放行不支持 no_steal_focus 的旧驱动。
+            state['fg'] = 100
+            executor.interaction.on_run = lambda: None
+            self.assertEqual((task.run(), task.run()), (False, True))
+            self.assertEqual((legacy_calls, task.engaged), ([], 0))
+            self.assertIn('先让开', task.info['状态'])
+            set_fg.assert_not_called()

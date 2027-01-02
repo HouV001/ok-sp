@@ -265,6 +265,35 @@ class RunsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_OK, '需要 OK')
+class StateTests(unittest.TestCase):
+    def test_global_pause_only_marks_the_running_task_as_paused(self):
+        from src.phone.state import build
+        running, queued, pending_task, idle = (job(name, cls) for name, cls in (
+            ('希尔伯特旅馆', 'HotelTask'), ('红藤秘弈', 'VineTask'), ('地脉', 'LeyTask'), ('每日签到', 'SignTask')))
+        for task, values in (running, queued, pending_task, idle):
+            vars(task).update(values, visible=True)
+        vars(running[0]).update(enabled=True, running=True, start_time=10)
+        vars(queued[0]).update(enabled=True)
+        tasks = [running[0], queued[0], pending_task[0], idle[0]]
+        executor = NS(onetime_tasks=tasks, onetime_task_queue=[running[0], queued[0]], current_task=running[0], paused=False)
+        controller = NS(is_task_pending=lambda task: task is pending_task[0])
+        service = NS(name='电脑', locked=False, launch=None, needs=None,
+                     runs=NS(running=lambda: running[0], launching=lambda: False, list=[]))
+        for name, value in (('executor', executor), ('app', NS(start_controller=controller)),
+                            ('config', {'version': '1.0'}), ('device_manager', NS(capture_method=None))):
+            self.enterContext(patch(f'ok.og.{name}', value, create=True))
+        before = build(service)
+        self.assertFalse(before['run']['paused'])
+        self.assertEqual({one['id']: one['state'] for one in before['tasks']},
+                         {'HotelTask': 'running', 'VineTask': 'queued', 'LeyTask': 'queued', 'SignTask': 'idle'})
+        executor.paused = True
+        after = build(service)
+        self.assertTrue(after['run']['paused'])
+        self.assertEqual({one['id']: one['state'] for one in after['tasks']},
+                         {'HotelTask': 'paused', 'VineTask': 'queued', 'LeyTask': 'queued', 'SignTask': 'idle'})
+
+
+@unittest.skipUnless(HAS_OK, '需要 OK')
 class NeedTests(unittest.TestCase):
     def setUp(self):
         from src.phone.service import PhoneService

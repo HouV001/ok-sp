@@ -15,11 +15,12 @@ export function start(task, snapshot) {
 
 function buttons(snapshot) {
   const { run, queue, launching, tasks } = snapshot, daily = tasks.find(one => one.id === DAILY);
-  const stop = kind => big(queue.length && run ? '全部停止' : '停止任务', () => void act('stop'), { kind, glyph: 'stop', disabled: busy('stop') });
-  if (run?.paused) return pair(big('继续', () => void act('resume'), { glyph: 'play', disabled: busy('resume') }), stop('soft bad'));
-  if (run) return pair(stop('danger'), big('暂停', () => void act('pause'), { kind: 'soft', glyph: 'pause', disabled: busy('pause') }));
+  const stop = kind => big(queue.length && run ? '全部停止' : '停止任务', () => void act('stop'), { key: 'stop', kind, glyph: 'stop', disabled: busy('stop') });
+  // Stop keeps its place, and each button has a key of its own: a tap that begins on one never ends on another.
+  if (run?.paused) return pair(stop('soft bad'), big('继续', () => void act('resume'), { key: 'resume', glyph: 'play', disabled: busy('resume') }));
+  if (run) return pair(stop('danger'), big('暂停', () => void act('pause'), { key: 'pause', kind: 'soft', glyph: 'pause', disabled: busy('pause') }));
   if (launching || queue.length) return stop('danger');
-  return daily ? big(`开始${shortName(daily.name)}`, () => start(daily, snapshot), { glyph: 'play', disabled: busy('run', DAILY) }) : null;
+  return daily ? big(`开始${shortName(daily.name)}`, () => start(daily, snapshot), { key: 'start', glyph: 'play', disabled: busy('run', DAILY) }) : null;
 }
 
 const info = run => run.info.length ? h('section', { key: 'info' }, title('进度'), h('div', { class: 'plate padded' }, h('dl', {}, run.info.map(([name, value]) => [h('dt', { key: name }, name), h('dd', { key: `${name} value` }, value)])))) : null;

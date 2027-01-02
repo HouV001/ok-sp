@@ -7,8 +7,9 @@ import { start } from './today.js';
 function row(task, snapshot) {
   const name = shortName(task.name), idle = task.state === 'idle';
   return h('div', { class: 'row', key: task.id }, badge(task.icon, !idle), words(name, TASK_STATE[task.state], 'live'),
-    idle ? round({ glyph: 'play', label: `开始${name}`, disabled: busy('run', task.id), act: () => start(task, snapshot) })
-      : round({ glyph: 'stop', label: `停止${name}`, disabled: busy('cancel', task.id), act: () => void act('cancel', task.id) }));
+    // Each has a key of its own: a tap that begins on one never ends on the other when the state changes under the finger.
+    idle ? round({ key: 'start', glyph: 'play', label: `开始${name}`, disabled: busy('run', task.id), act: () => start(task, snapshot) })
+      : round({ key: 'stop', glyph: 'stop', label: `停止${name}`, disabled: busy('cancel', task.id), act: () => void act('cancel', task.id) }));
 }
 
 export const tasks = {

@@ -77,7 +77,7 @@ class Backend:
     def __init__(self):
         self.pictures, self.refuses, self.asked, self.runs = 0, '', [], NS(list=[{'id': 'a'}])
 
-    def act(self, command):
+    def act(self, command, allowed=None):
         self.asked.append(command)
         if self.refuses:
             raise ValueError(self.refuses)
@@ -225,6 +225,71 @@ class ServerTests(unittest.TestCase):
         self.addCleanup(again.close)
         self.assertEqual(again.port, port)
 
+    def test_a_command_waiting_for_the_lock_is_rechecked_before_it_runs(self):
+        from src.phone.server import FORGOTTEN, PhoneServer
+        from src.phone.service import ON, PhoneService
+
+        def ask_on(port, key, body):
+            line = HTTPConnection('127.0.0.1', port, timeout=10)
+            try:
+                content = json.dumps(body).encode()
+                line.putrequest('POST', '/v1/command')
+                line.putheader('Authorization', f'Bearer {key}')
+                line.putheader('Content-Length', str(len(content)))
+                line.endheaders(content)
+                reply = line.getresponse()
+                return reply.status, json.loads(reply.read())
+            finally:
+                line.close()
+
+        cases = (
+            ('removed', {'cmd': 'run', 'id': 'HotelTask'}, lambda srv, svc, pairing, key: pairing.remove(pairing.find(key)['id'])),
+            ('stopped', {'cmd': 'stop'}, lambda srv, svc, pairing, key: srv.stop()),
+            ('switched_off', {'cmd': 'cancel', 'id': 'HotelTask'}, lambda srv, svc, pairing, key: svc.config.__setitem__(ON, False)),
+            ('exiting', {'cmd': 'pause'}, lambda srv, svc, pairing, key: svc.exit_event.set()),
+            ('still_valid', {'cmd': 'resume'}, lambda srv, svc, pairing, key: None),
+        )
+        for label, command, happen in cases:
+            with self.subTest(label):
+                ran, entered = [], threading.Event()
+                service = PhoneService.__new__(PhoneService)
+                vars(service).update(name='电脑', config={ON: True}, exit_event=threading.Event(),
+                                     _acting=threading.Lock(), feed=Feed(), runs=NS(list=[]))
+                service._task = lambda task_id: task_id
+                for action in ('run', 'cancel', 'stop', 'pause', 'resume'):
+                    setattr(service, '_do_' + action, lambda *_args, name=action: ran.append(name))
+                real_act = service.act
+                service.act = lambda cmd, allowed=None, act=real_act, seen=entered: (seen.set(), act(cmd, allowed))[1]
+                pairing = Pairing({})
+                server = PhoneServer(service, pairing, [(addresses.LOCAL, '127.0.0.1')], 0)
+                try:
+                    key = pairing.pair(pairing.new_code(), '平板')[0]
+                    answer = []
+                    service._acting.acquire()
+                    held = True
+                    try:
+                        worker = threading.Thread(target=lambda: answer.append(ask_on(server.port, key, command)))
+                        worker.start()
+                        self.assertTrue(entered.wait(5))
+                        happen(server, service, pairing, key)
+                        service._acting.release()
+                        held = False
+                        worker.join(5)
+                        self.assertFalse(worker.is_alive())
+                    finally:
+                        if held:
+                            service._acting.release()
+                finally:
+                    server.close()
+                status, data = answer[0]
+                if label == 'removed':
+                    self.assertEqual((status, data, ran), (*FORGOTTEN, []))
+                elif label == 'still_valid':
+                    self.assertEqual((status, data, ran), (200, {'ok': True}, ['resume']))
+                else:
+                    self.assertEqual((status, data.get('ok'), 'forgotten' in data, ran), (200, False, False, []))
+                    self.assertTrue(data.get('error'))
+
 
 @unittest.skipUnless(shutil.which('node'), '需要 Node.js')
 class PageTests(unittest.TestCase):
@@ -236,7 +301,7 @@ class PageTests(unittest.TestCase):
             run = subprocess.run([shutil.which('node'), str(Path(__file__).with_name('phone_web.mjs')), folder],
                                  capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('pass 9', run.stdout)
+        self.assertIn('pass 12', run.stdout)
 
 
 if __name__ == '__main__':

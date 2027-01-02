@@ -9,8 +9,8 @@ export const words = (name, line, tone = '') => h('span', { class: 'words' }, h(
 export const row = ({ key, icon: symbol, on, name, line, tone, end }) => h('div', { key, class: 'row' }, symbol ? badge(symbol, on) : null, words(name, line, tone), end ? h('em', {}, end) : null);
 /** A row that opens something. */
 export const link = ({ key, to, name, line, tone, end }) => h('a', { key, class: 'row', href: to }, words(name, line, tone), end ? h('em', {}, end) : null, icon('next'));
-export const big = (text, act, { kind = '', glyph = null, disabled = false } = {}) => h('button', { class: `big ${kind}`, type: 'button', onclick: act, disabled }, glyph ? icon(glyph) : null, text);
-export const round = ({ glyph, act, label, disabled }) => h('button', { class: 'round', type: 'button', 'aria-label': label, disabled: !!disabled, onclick: act }, icon(glyph));
+export const big = (text, act, { key, kind = '', glyph = null, disabled = false } = {}) => h('button', { key, class: `big ${kind}`, type: 'button', onclick: act, disabled }, glyph ? icon(glyph) : null, text);
+export const round = ({ key, glyph, act, label, disabled }) => h('button', { key, class: 'round', type: 'button', 'aria-label': label, disabled: !!disabled, onclick: act }, icon(glyph));
 export const pair = (...buttons) => h('div', { class: 'two' }, buttons);
 export const screen = (src, when, why) => h('div', { class: 'picture' }, src ? h('img', { src, alt: '游戏画面' }) : h('span', { class: 'wait' }, why), when ? h('time', {}, when) : null);
 export const reason = text => h('div', { class: 'plate padded say-lines' }, reasonLines(text).map((line, i) => h('p', { key: String(i) }, line)));

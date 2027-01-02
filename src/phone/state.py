@@ -41,10 +41,14 @@ def tasks_of(executor):
     return found
 
 
-def _state(task, controller):
+def _state(task, controller, paused=False):
     if controller.is_task_pending(task):
         return 'queued'
-    return 'idle' if not task.enabled else 'paused' if task.paused else 'running' if task.running else 'queued'
+    if not task.enabled:
+        return 'idle'
+    if task.paused or (task.running and paused):
+        return 'paused'
+    return 'running' if task.running else 'queued'
 
 
 def game_open():
@@ -72,7 +76,8 @@ def build(service):
             'info': _info(run), 'lines': _lines(), 'steps': steps_of(run)},
         'queue': [str(task.name) for task in waiting], 'needs': service.needs,
         'last': next(iter(service.runs.list), None),
-        'tasks': [{'id': type(task).__name__, 'name': str(task.name), 'group': group, 'icon': icon, 'state': _state(task, controller)}
+        'tasks': [{'id': type(task).__name__, 'name': str(task.name), 'group': group, 'icon': icon,
+                   'state': _state(task, controller, executor.paused)}
                   for task, group, icon in tasks_of(executor)],
     }
 

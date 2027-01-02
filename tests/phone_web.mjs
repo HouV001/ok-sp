@@ -19,7 +19,9 @@ put('fetch', (path, { headers }) => new Promise((done, fail) => {
   one.lose = () => { waiting.delete(one); fail(new Error('断线')); };
   asked.push(one); waiting.add(one);
 }));
-const [store, link, pictures, { runs }] = await Promise.all(['core/store.js', 'pc/link.js', 'parts/pictures.js', 'pages/runs.js'].map(name => import(src + name)));
+const [store, link, pictures, { runs }, { tasks }, { today }, { ask }] = await Promise.all([
+  'core/store.js', 'pc/link.js', 'parts/pictures.js', 'pages/runs.js', 'pages/tasks.js', 'pages/today.js', 'parts/ask.js'
+].map(name => import(src + name)));
 
 const settle = () => new Promise(done => real(done, 20));
 const pairedWith = () => link.current()?.key, pairInAnotherTab = key => kept.set('oksp-paired', JSON.stringify({ key, name: '电脑' }));
@@ -135,4 +137,71 @@ test('记录里的画面因断线没取到，连上以后会再取', async () =>
     page(); (await asks()).reply(image('SHOT')); await settle(); assert.match(page(), /SHOT/);
     Date.now = () => now() + 60000; page(); assert.equal(asked.length, 0); // 取到了就不再取。
   } finally { Date.now = now; }
+});
+
+const buttonsIn = node => !node || typeof node !== 'object' ? []
+  : Array.isArray(node) ? node.flatMap(buttonsIn)
+    : [...(node.tag === 'button' ? [node] : []), ...buttonsIn(node.kids)];
+
+test('任务页同一行的开始和停止用不同的 key', () => {
+  const rowButton = state => buttonsIn(tasks.draw({
+    run: null, queue: [], launching: false,
+    tasks: [{ id: 'HotelTask', name: '希尔伯特旅馆', group: '玩法', icon: 'dots', state }]
+  }))[0];
+  const start = rowButton('idle'), stop = rowButton('running'), queued = rowButton('queued');
+  assert.ok(start.props.key && stop.props.key);
+  assert.notEqual(start.props.key, stop.props.key);
+  assert.equal(stop.props.key, queued.props.key);
+});
+test('进度页的停止在运行和暂停时位置不变，且各动作的 key 不同', () => {
+  const heroButtons = run => {
+    const tree = today.draw({
+      time: TIME, pc: { name: '电脑', version: '1', locked: false }, game: 'closed', launching: false, launch: null,
+      needs: null, queue: [], last: null, run,
+      tasks: [{ id: 'DailyUnifiedTask', name: '一键日常', group: '日常', icon: 'dots', state: run ? (run.paused ? 'paused' : 'running') : 'idle' }]
+    });
+    const hero = tree.kids[0].kids.find(one => one.props?.key === 'hero');
+    return buttonsIn(hero);
+  };
+  const running = heroButtons({ name: '一键日常', paused: false, startedAt: TIME, info: [], lines: [], steps: [] });
+  const paused = heroButtons({ name: '一键日常', paused: true, startedAt: TIME, info: [], lines: [], steps: [] });
+  const idle = heroButtons(null);
+  assert.equal(running.length, 2);
+  assert.equal(paused.length, 2);
+  assert.equal(running[0].kids.at(-1), '停止任务');
+  assert.equal(paused[0].kids.at(-1), '停止任务');
+  assert.equal(running[1].kids.at(-1), '暂停');
+  assert.equal(paused[1].kids.at(-1), '继续');
+  const keys = [running[0].props.key, running[1].props.key, paused[1].props.key, idle[0].props.key];
+  assert.ok(keys.every(Boolean));
+  assert.equal(running[0].props.key, paused[0].props.key);
+  assert.equal(new Set(keys).size, 4);
+});
+
+/** 只够确认框用的 DOM。 */
+class Box {
+  nodeType = 1; childNodes = []; heard = []; open = false;
+  constructor(name) { this.localName = name; }
+  setAttribute() {} remove() {}
+  insertBefore(node) { this.childNodes.push(node); }
+  addEventListener(name, run, first = false) { this.heard.push({ name, run, first }); }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  tap(target) {
+    let stopped = false;
+    const event = { target, stopPropagation() { stopped = true; } }, hear = first => { for (const one of this.heard) if (!stopped && one.name === 'click' && one.first === first) one.run(event); };
+    hear(true); if (!stopped) target.onclick?.(event); hear(false);
+  }
+}
+test('连点两下「开始」，第二下落在确认框上不算，看过再点才算', () => {
+  const savedDocument = globalThis.document, savedClock = globalThis.performance;
+  let box, clock = 1000, done = 0;
+  try {
+    put('performance', { now: () => clock });
+    put('document', { createElement: name => new Box(name), createTextNode: data => ({ nodeType: 3, data }), body: { append: node => { box = node; } } });
+    ask({ title: '开始希尔伯特旅馆？', yes: '开始' }, () => { done++; });
+    const [yes] = box.childNodes.filter(one => one.localName === 'button');
+    for (const late of [0, 120, 350]) { clock = 1000 + late; box.tap(yes); box.tap(box); assert.equal(done, 0); assert.ok(box.open); }
+    clock = 1450; box.tap(yes); assert.equal(done, 1); assert.ok(!box.open);
+  } finally { put('document', savedDocument); put('performance', savedClock); }
 });

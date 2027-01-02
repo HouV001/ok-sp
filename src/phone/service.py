@@ -22,7 +22,7 @@ RETRIES = 24  # 有地址没能打开时，每隔 LOOK 秒再试一次，最多�
 SLOW_LAUNCH = 25  # 打开游戏超过这么多秒，多半在等人登录或更新
 LAUNCH_TITLE = '白银之城启动'
 ACTIONS = 'run', 'cancel', 'stop', 'pause', 'resume'
-STOP_WAIT = 3  # 点停止时正好在启动，最多等这么多秒，把刚放进队列的也停掉
+STOP_WAIT = 3  # 点停止或取消时正好在启动，最多等这么多秒，把刚放进队列的也停掉。等不到就说没能确认
 SEE_OUT = 2  # 助手退出时，最多等这么多秒，把刚停下的那一次记完。OK 自己最多等 3 秒
 LOCKED = '电脑锁屏或者断开了远程桌面'
 
@@ -198,12 +198,15 @@ class PhoneService:
         at, frame = picture.grab(self.runs.running() is not None, self.runs.launching())
         return {'at': None if at is None else text_of(at), 'image': picture.data_uri(picture.jpeg(frame))}
 
-    def act(self, command):
-        """一次只做一件。两个设备同时点开始，后到的那个会看到它已经在排队。"""
+    def act(self, command, allowed=lambda: True):
+        """一次只做一件。两个设备同时点开始，后到的那个会看到它已经在排队。allowed() 说这个请求现在还算不算数。"""
         name = command.get('cmd')
         if name not in ACTIONS:
             raise ValueError('这个版本的助手不会做这件事，请先更新。')
         with self._acting:
+            # 前面那件可能要做几秒，这时设备可能已经被移除，手机远程也可能关了。动手前再看一次。
+            if not (self._goes_on() and allowed()):
+                raise ValueError('手机远程已经关了，没有照做。')
             getattr(self, '_do_' + name)(*([self._task(command.get('id'))] if name in ('run', 'cancel') else ()))
         self.feed.wake()
         return {}
@@ -231,28 +234,55 @@ class PhoneService:
         controller.start(task)
 
     @staticmethod
-    def _do_cancel(task):
-        """和电脑上的「停止」一样，见 OK 的 tasks_page.stop_task。"""
+    def _stop_one(task):
+        """和电脑上的「停止」一样，见 OK 的 tasks_page.stop_task。返回它刚才是不是还在等游戏打开。"""
         from ok import og
-        og.app.start_controller.cancel_task(task)
+        pending = og.app.start_controller.cancel_task(task)
         task.disable()
         if task.paused:
             task.unpause()
+        return pending
+
+    @staticmethod
+    def _settle(again):
+        """刚停过一次。手上要是有一次启动已经过了检查，它还会把任务放进队列：等它做完，再停一次才算停下。"""
+        from ok import og
+        done, end = threading.Event(), time.monotonic() + STOP_WAIT
+        # 启动都在这条线程上做，停过以后再排进去的轮到了，停以前开始的就做完了。不看 starting：取消过的启动会让它一直亮着。
+        og.app.start_controller.handler.post(done.set)
+        while not done.wait(.05):
+            again()
+            if time.monotonic() > end:
+                raise ValueError('电脑还在启动，没能确认已经停下，请过几秒再看一下。')
+        again()
+
+    def _do_cancel(self, task):
+        from ok import og
+        controller = og.app.start_controller
+        before = vars(controller).get('_active_task')
+        pending = self._stop_one(task)
+        # 正在为别的任务打开游戏，这个还在名单里等：拿掉就不会再跑，不用等游戏打开。
+        # before 是 None 时不算：OK 先查名单，再写 _active_task，中间那一刻启动的可能就是它。
+        if pending and before is not None and before is not task and vars(controller).get('_active_task') is before:
+            return
+
+        def again():
+            if task.enabled or task in og.executor.onetime_task_queue:
+                self._stop_one(task)
+        self._settle(again)
 
     def _do_stop(self):
         """全部停下，排队的和正在打开游戏的也一样。停下以后不会等游戏打开又自己跑起来。"""
         from ok import og
-        controller, end = og.app.start_controller, time.monotonic() + STOP_WAIT
-        controller.cancel_start()
-        while True:
-            starting = controller.starting  # 先看再停：它结束以前放进队列的，下面都能停到
+
+        def again():
+            og.app.start_controller.cancel_start()  # 启动一开始会清掉取消标记，所以每次都要再说
             # 正在跑的最后停。先停它的话，排在后面的会马上接着跑，哪怕只有一瞬间。
             for task in sorted(og.executor.onetime_tasks, key=lambda one: bool(one.running)):
                 if task.enabled or task in og.executor.onetime_task_queue:
-                    self._do_cancel(task)
-            if not starting or time.monotonic() > end:
-                return
-            time.sleep(.05)
+                    self._stop_one(task)
+        again()
+        self._settle(again)
 
     def _do_pause(self):
         task = self.runs.running()
